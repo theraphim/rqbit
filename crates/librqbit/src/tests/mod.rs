@@ -5,4 +5,5 @@ mod e2e_padded_files;
 mod e2e_stream;
 mod events;
 mod fake_peer;
+mod persistence;
 pub mod test_util;
