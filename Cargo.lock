@@ -4913,6 +4913,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "size_format",
+ "socket2",
  "tokio",
  "tokio-util",
  "tracing",

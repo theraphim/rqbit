@@ -25,6 +25,37 @@ mod timeout;
 #[cfg(feature = "webui")]
 mod webui;
 
+/// A listener accepted by [`HttpApi::make_http_api_and_run`].
+pub enum HttpApiListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl From<TcpListener> for HttpApiListener {
+    fn from(listener: TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+
+#[cfg(unix)]
+impl From<tokio::net::UnixListener> for HttpApiListener {
+    fn from(listener: tokio::net::UnixListener) -> Self {
+        Self::Unix(listener)
+    }
+}
+
+impl HttpApiListener {
+    /// Returns the bound TCP socket address, or `None` for a Unix domain socket.
+    pub fn bind_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Tcp(tcp) => Some(tcp.bind_addr()),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+}
+
 /// An HTTP server for the API.
 pub struct HttpApi {
     api: Api,
@@ -85,12 +116,12 @@ impl HttpApi {
         }
     }
 
-    /// Run the HTTP server forever on the given address.
+    /// Run the HTTP server forever on the given listener.
     /// If read_only is passed, no state-modifying methods will be exposed.
     #[inline(never)]
     pub fn make_http_api_and_run(
         #[allow(unused_mut)] mut self,
-        listener: TcpListener,
+        listener: impl Into<HttpApiListener>,
         upnp_router: Option<Router>,
     ) -> BoxFuture<'static, anyhow::Result<()>> {
         #[cfg(feature = "prometheus")]
@@ -168,45 +199,116 @@ impl HttpApi {
             main_router = main_router.nest("/upnp", upnp_router);
         }
 
-        let app = main_router
-            .layer(cors_layer)
-            .layer(
-                tower_http::trace::TraceLayer::new_for_http()
-                    .make_span_with(|req: &Request| {
-                        let method = req.method();
-                        let uri = req.uri();
-                        if let Some(ConnectInfo(addr)) = req
-                            .extensions()
-                            .get::<ConnectInfo<librqbit_dualstack_sockets::WrappedSocketAddr>>()
-                        {
-                            debug_span!("request", %method, %uri, addr=%addr.0)
-                        } else {
-                            debug_span!("request", %method, %uri)
-                        }
-                    })
-                    .on_request(|req: &Request, _: &Span| {
-                        if req.uri().path().starts_with("/upnp") {
-                            debug!(headers=?req.headers())
-                        }
-                    })
-                    .on_response(DefaultOnResponse::new().include_headers(true))
-                    .on_failure({
-                        let mut default = DefaultOnFailure::new();
-                        move |failure_class, latency, span: &Span| match failure_class {
-                            tower_http::classify::ServerErrorsFailureClass::StatusCode(
-                                StatusCode::NOT_IMPLEMENTED,
-                            ) => {}
-                            _ => default.on_failure(failure_class, latency, span),
-                        }
-                    }),
-            )
-            .into_make_service_with_connect_info::<librqbit_dualstack_sockets::WrappedSocketAddr>();
+        let router = main_router.layer(cors_layer).layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(|req: &Request| {
+                    let method = req.method();
+                    let uri = req.uri();
+                    if let Some(ConnectInfo(addr)) = req
+                        .extensions()
+                        .get::<ConnectInfo<librqbit_dualstack_sockets::WrappedSocketAddr>>()
+                    {
+                        debug_span!("request", %method, %uri, addr=%addr.0)
+                    } else {
+                        debug_span!("request", %method, %uri)
+                    }
+                })
+                .on_request(|req: &Request, _: &Span| {
+                    if req.uri().path().starts_with("/upnp") {
+                        debug!(headers=?req.headers())
+                    }
+                })
+                .on_response(DefaultOnResponse::new().include_headers(true))
+                .on_failure({
+                    let mut default = DefaultOnFailure::new();
+                    move |failure_class, latency, span: &Span| match failure_class {
+                        tower_http::classify::ServerErrorsFailureClass::StatusCode(
+                            StatusCode::NOT_IMPLEMENTED,
+                        ) => {}
+                        _ => default.on_failure(failure_class, latency, span),
+                    }
+                }),
+        );
 
+        let listener = listener.into();
         async move {
-            axum::serve(listener, app)
-                .await
-                .context("error running HTTP API")
+            match listener {
+                HttpApiListener::Tcp(tcp) => {
+                    let app = router.into_make_service_with_connect_info::<librqbit_dualstack_sockets::WrappedSocketAddr>();
+                    axum::serve(tcp, app)
+                        .await
+                        .context("error running HTTP API")
+                }
+                #[cfg(unix)]
+                HttpApiListener::Unix(unix) => axum::serve(unix, router)
+                    .await
+                    .context("error running HTTP API"),
+            }
         }
         .boxed()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::{Session, SessionOptions};
+
+    #[tokio::test]
+    async fn test_http_api_unix_socket() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sock_path = dir.path().join("rqbit-api.sock");
+        let out_dir = dir.path().join("downloads");
+        std::fs::create_dir(&out_dir)?;
+
+        let unix_listener = tokio::net::UnixListener::bind(&sock_path)?;
+        let api_listener = HttpApiListener::from(unix_listener);
+        assert_eq!(api_listener.bind_addr(), None);
+
+        let session = Session::new_with_opts(
+            out_dir,
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                disable_local_service_discovery: true,
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        #[cfg(feature = "tracing-subscriber-utils")]
+        let api = Api::new(session.clone(), None, None);
+        #[cfg(not(feature = "tracing-subscriber-utils"))]
+        let api = Api::new(session.clone(), None);
+
+        let server =
+            tokio::spawn(HttpApi::new(api, None).make_http_api_and_run(api_listener, None));
+
+        let mut stream = tokio::net::UnixStream::connect(&sock_path).await?;
+        stream
+            .write_all(b"GET /torrents HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected HTTP status line in response: {response:?}"
+        );
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .context("missing HTTP header/body separator")?;
+        assert!(
+            body.contains("\"torrents\""),
+            "expected torrents field in body, got: {body:?}"
+        );
+
+        server.abort();
+        session.stop().await;
+        Ok(())
     }
 }

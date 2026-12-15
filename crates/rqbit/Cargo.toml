@@ -35,7 +35,7 @@ librqbit = { workspace = true, features = [
     "upnp-serve-adapter",
     "watch",
 ] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 console-subscriber = { workspace = true, optional = true }
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive", "deprecated", "env"] }
@@ -61,6 +61,7 @@ tokio-util.workspace = true
 gethostname.workspace = true
 url.workspace = true
 librqbit-dualstack-sockets.workspace = true
+socket2.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
