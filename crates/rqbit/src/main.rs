@@ -16,7 +16,7 @@ use librqbit::{
     CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerMode, ListenerOptions,
     PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
     dht::DhtPersistenceConfig,
-    http_api::{HttpApi, HttpApiOptions},
+    http_api::{HttpApi, HttpApiListener, HttpApiOptions},
     librqbit_spawn,
     limits::LimitsConfig,
     storage::{StorageFactory, StorageFactoryExt, filesystem::FilesystemStorageFactory},
@@ -98,6 +98,18 @@ struct Opts {
     /// will listen on an ephemeral port that it will print.
     #[arg(long = "http-api-listen-addr", env = "RQBIT_HTTP_API_LISTEN_ADDR")]
     http_api_listen_addr: Option<SocketAddr>,
+
+    /// The Unix domain socket path for HTTP API.
+    ///
+    /// Mutually exclusive with --http-api-listen-addr. Ignored if rqbit is passed
+    /// a socket by systemd via socket activation.
+    #[cfg(unix)]
+    #[arg(
+        long = "http-api-listen-unix",
+        env = "RQBIT_HTTP_API_LISTEN_UNIX",
+        conflicts_with = "http_api_listen_addr"
+    )]
+    http_api_listen_unix: Option<PathBuf>,
 
     /// Allow creating torrents via HTTP API
     #[arg(long = "http-api-allow-create", env = "RQBIT_HTTP_API_ALLOW_CREATE")]
@@ -436,6 +448,43 @@ enum SubCommand {
     Completions(CompletionsOpts),
 }
 
+/// Convert a file descriptor passed by systemd into an [`HttpApiListener`].
+#[cfg(target_os = "linux")]
+fn http_listener_from_fd(fd: std::os::fd::OwnedFd) -> anyhow::Result<HttpApiListener> {
+    let sock = socket2::Socket::from(fd);
+    match sock
+        .domain()
+        .context("error inspecting systemd socket domain")?
+    {
+        socket2::Domain::UNIX => {
+            let sock_type = sock
+                .r#type()
+                .context("error inspecting systemd socket type")?;
+            if sock_type != socket2::Type::STREAM {
+                bail!("expected a stream Unix socket, got {sock_type:?}");
+            }
+            if !sock
+                .is_listener()
+                .context("error checking systemd socket listening state")?
+            {
+                bail!("expected a listening Unix socket");
+            }
+            sock.set_nonblocking(true)
+                .context("error setting systemd Unix socket nonblocking")?;
+            let fd: std::os::fd::OwnedFd = sock.into();
+            let std_listener = std::os::unix::net::UnixListener::from(fd);
+            let listener = tokio::net::UnixListener::from_std(std_listener)
+                .context("error adopting systemd Unix socket")?;
+            Ok(HttpApiListener::Unix(listener))
+        }
+        socket2::Domain::IPV4 | socket2::Domain::IPV6 => {
+            let fd: std::os::fd::OwnedFd = sock.into();
+            Ok(HttpApiListener::Tcp(TcpListener::try_from(fd)?))
+        }
+        other => bail!("unsupported systemd socket domain: {other:?}"),
+    }
+}
+
 /// Return the API listener socket passed to rqbit by systemd, if any.
 ///
 /// An error indicates that the process was passed socket information by systemd, but we were unable
@@ -443,7 +492,7 @@ enum SubCommand {
 ///
 /// Returns `None` if this function has already been called or if no socket was provided by systemd.
 #[cfg(target_os = "linux")]
-fn api_socket_from_systemd() -> anyhow::Result<Option<TcpListener>> {
+fn api_socket_from_systemd() -> anyhow::Result<Option<HttpApiListener>> {
     use std::os::fd::{FromRawFd, OwnedFd, RawFd};
     use std::str::FromStr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -482,7 +531,7 @@ fn api_socket_from_systemd() -> anyhow::Result<Option<TcpListener>> {
     }
 
     let listen_fd = unsafe { OwnedFd::from_raw_fd(SD_LISTEN_FDS_START) };
-    Ok(Some(TcpListener::try_from(listen_fd)?))
+    Ok(Some(http_listener_from_fd(listen_fd)?))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -992,6 +1041,90 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
     }
 }
 
+/// RAII guard that removes a self-bound Unix domain socket file on drop.
+#[cfg(unix)]
+struct UnixSocketGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(not(unix))]
+type UnixSocketGuard = ();
+
+#[cfg(unix)]
+fn bind_unix_http_listener(unix_path: &Path) -> anyhow::Result<(HttpApiListener, UnixSocketGuard)> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match std::fs::symlink_metadata(unix_path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(unix_path).with_context(|| {
+                    format!(
+                        "error removing existing HTTP API Unix socket at {}",
+                        unix_path.display()
+                    )
+                })?;
+            } else {
+                bail!(
+                    "refusing to overwrite non-socket path {} for HTTP API Unix socket",
+                    unix_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "error inspecting HTTP API Unix socket path {}",
+                    unix_path.display()
+                )
+            });
+        }
+    }
+
+    let listener = tokio::net::UnixListener::bind(unix_path).with_context(|| {
+        format!(
+            "error binding HTTP server to Unix socket {}",
+            unix_path.display()
+        )
+    })?;
+    Ok((
+        HttpApiListener::Unix(listener),
+        UnixSocketGuard(unix_path.to_path_buf()),
+    ))
+}
+
+fn select_http_listener(
+    listen_addr: SocketAddr,
+    opts: &Opts,
+) -> anyhow::Result<(HttpApiListener, Option<UnixSocketGuard>)> {
+    #[cfg(target_os = "linux")]
+    let systemd_listener = api_socket_from_systemd().unwrap_or_else(|e| {
+        error!("systemd socket-activation failed: {e}");
+        None
+    });
+    #[cfg(not(target_os = "linux"))]
+    let systemd_listener = None;
+
+    if let Some(listener) = systemd_listener {
+        return Ok((listener, None));
+    }
+
+    #[cfg(unix)]
+    if let Some(ref unix_path) = opts.http_api_listen_unix {
+        let (listener, guard) = bind_unix_http_listener(unix_path)?;
+        return Ok((listener, Some(guard)));
+    }
+
+    let listener = TcpListener::bind_tcp(listen_addr, Default::default())
+        .with_context(|| format!("error binding HTTP server to {listen_addr}"))?;
+    Ok((HttpApiListener::Tcp(listener), None))
+}
+
 async fn start_http_api(
     cancel: CancellationToken,
     session: Arc<Session>,
@@ -1006,49 +1139,61 @@ async fn start_http_api(
         Some(log_config.line_broadcast),
     );
 
-    #[cfg(target_os = "linux")]
-    let systemd_listener = api_socket_from_systemd().unwrap_or_else(|e| {
-        error!("systemd socket-activation failed: {e}");
-        None
-    });
-    #[cfg(not(target_os = "linux"))]
-    let systemd_listener = None;
     let http_api = HttpApi::new(api, Some(http_api_opts));
-    let listener = match systemd_listener {
-        Some(listener) => listener,
-        None => TcpListener::bind_tcp(listen_addr, Default::default())
-            .with_context(|| format!("error binding HTTP server to {listen_addr}"))?,
-    };
+    let (listener, unix_socket_guard) = select_http_listener(listen_addr, opts)?;
 
-    let listen_addr = listener.bind_addr();
-    info!("started HTTP API at http://{listen_addr}");
+    let (mdns_advertisement, mut upnp_server) = match listener {
+        HttpApiListener::Tcp(ref tcp) => {
+            let listen_addr = tcp.bind_addr();
+            info!("started HTTP API at http://{listen_addr}");
 
-    let mdns_advertisement = if opts.enable_mdns {
-        Some(advertise_http_api(listen_addr)?)
-    } else {
-        None
-    };
+            let mdns_advertisement = if opts.enable_mdns {
+                Some(advertise_http_api(listen_addr)?)
+            } else {
+                None
+            };
 
-    let mut upnp_server = {
-        match opts.enable_upnp_server {
-            true => {
-                if listen_addr.ip().is_loopback() {
-                    bail!(
-                        "cannot enable UPNP server as HTTP API listen addr is localhost. Change --http-api-listen-addr to start with 0.0.0.0"
-                    );
+            let upnp_server = match opts.enable_upnp_server {
+                true => {
+                    if listen_addr.ip().is_loopback() {
+                        bail!(
+                            "cannot enable UPNP server as HTTP API listen addr is localhost. Change --http-api-listen-addr to start with 0.0.0.0"
+                        );
+                    }
+                    let server = session
+                        .make_upnp_adapter(
+                            opts.upnp_server_friendly_name.clone().unwrap_or_else(|| {
+                                format!("rqbit@{}", gethostname::gethostname().to_string_lossy())
+                            }),
+                            listen_addr.port(),
+                        )
+                        .await
+                        .context("error starting UPNP server")?;
+                    Some(server)
                 }
-                let server = session
-                    .make_upnp_adapter(
-                        opts.upnp_server_friendly_name.clone().unwrap_or_else(|| {
-                            format!("rqbit@{}", gethostname::gethostname().to_string_lossy())
-                        }),
-                        listen_addr.port(),
-                    )
-                    .await
-                    .context("error starting UPNP server")?;
-                Some(server)
+                false => None,
+            };
+            (mdns_advertisement, upnp_server)
+        }
+        #[cfg(unix)]
+        HttpApiListener::Unix(ref unix) => {
+            if let Some(path) = unix
+                .local_addr()
+                .ok()
+                .and_then(|a| a.as_pathname().map(|p| p.to_path_buf()))
+            {
+                info!("started HTTP API at unix://{}", path.display());
+            } else {
+                info!("started HTTP API on Unix socket");
             }
-            false => None,
+
+            if opts.enable_mdns {
+                bail!("cannot enable mDNS when HTTP API is listening on a Unix socket");
+            }
+            if opts.enable_upnp_server {
+                bail!("cannot enable UPNP server when HTTP API is listening on a Unix socket");
+            }
+            (None, None)
         }
     };
 
@@ -1056,8 +1201,9 @@ async fn start_http_api(
     let http_api_fut = http_api.make_http_api_and_run(listener, upnp_router);
 
     Ok(async move {
-        // Keep the mDNS advertisement (if any) alive for the server's lifetime.
+        // Keep the mDNS advertisement and owned Unix socket file (if any) alive for the server's lifetime.
         let _mdns_advertisement = mdns_advertisement;
+        let _unix_socket_guard = unix_socket_guard;
 
         let res = match upnp_server {
             Some(srv) => {
@@ -1254,5 +1400,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    struct TempDirGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl TempDirGuard {
+        fn new(prefix: &str) -> anyhow::Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("rqbit-{prefix}-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_opts_http_api_listen_unix() {
+        use clap::Parser;
+
+        let opts = crate::Opts::try_parse_from([
+            "rqbit",
+            "--http-api-listen-unix",
+            "/tmp/rqbit.sock",
+            "server",
+            "start",
+            "/tmp",
+        ])
+        .expect("--http-api-listen-unix should parse");
+        assert_eq!(
+            opts.http_api_listen_unix.as_deref(),
+            Some(std::path::Path::new("/tmp/rqbit.sock"))
+        );
+
+        let conflict = crate::Opts::try_parse_from([
+            "rqbit",
+            "--http-api-listen-unix",
+            "/tmp/rqbit.sock",
+            "--http-api-listen-addr",
+            "127.0.0.1:3030",
+            "server",
+            "start",
+            "/tmp",
+        ]);
+        assert!(
+            conflict.is_err(),
+            "--http-api-listen-unix and --http-api-listen-addr must conflict"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bind_unix_http_listener_stale_and_non_socket() -> anyhow::Result<()> {
+        let dir = TempDirGuard::new("unix-bind")?;
+        let sock_path = dir.path().join("api.sock");
+
+        // Create a stale socket file and drop the listener before rebinding.
+        let _stale = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        drop(_stale);
+        assert!(sock_path.exists());
+
+        {
+            let (listener, _guard) = crate::bind_unix_http_listener(&sock_path)?;
+            assert!(matches!(listener, crate::HttpApiListener::Unix(_)));
+            assert!(sock_path.exists());
+        }
+        // Guard drop removes the owned socket file.
+        assert!(!sock_path.exists());
+
+        // Refuse to overwrite a non-socket regular file.
+        let file_path = dir.path().join("regular.txt");
+        std::fs::write(&file_path, b"keep")?;
+        let err = crate::bind_unix_http_listener(&file_path).err();
+        assert!(err.is_some(), "expected error for regular file");
+        assert_eq!(std::fs::read(&file_path)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_http_listener_from_fd_unix() -> anyhow::Result<()> {
+        use std::os::fd::OwnedFd;
+        let dir = TempDirGuard::new("fd-unix")?;
+        let sock_path = dir.path().join("systemd.sock");
+        let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        let listener = crate::http_listener_from_fd(OwnedFd::from(std_listener))?;
+        assert!(matches!(listener, crate::HttpApiListener::Unix(_)));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_http_listener_from_fd_tcp() -> anyhow::Result<()> {
+        use std::os::fd::OwnedFd;
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listener = crate::http_listener_from_fd(OwnedFd::from(std_listener))?;
+        assert!(matches!(listener, crate::HttpApiListener::Tcp(_)));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_http_listener_from_fd_unix_datagram_errors() -> anyhow::Result<()> {
+        use std::os::fd::OwnedFd;
+        let dgram = std::os::unix::net::UnixDatagram::unbound()?;
+        let res = crate::http_listener_from_fd(OwnedFd::from(dgram));
+        assert!(res.is_err(), "expected error for UnixDatagram socket");
+        Ok(())
     }
 }
