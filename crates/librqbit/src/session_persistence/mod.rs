@@ -13,7 +13,9 @@ use librqbit_core::magnet::Magnet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    AddTorrent, AddTorrentOptions, bitv_factory::BitVFactory, session::TorrentId,
+    AddTorrent, AddTorrentOptions,
+    bitv_factory::{BitVFactory, CheckProgress},
+    session::TorrentId,
     torrent_state::ManagedTorrentHandle,
 };
 
@@ -83,6 +85,15 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()>;
     async fn update_uploaded_bytes(&self, updates: &[(TorrentId, u64)]) -> anyhow::Result<()>;
+    async fn update_check_progress(
+        &self,
+        updates: &[(TorrentId, CheckProgress)],
+    ) -> anyhow::Result<()> {
+        for (id, progress) in updates {
+            self.store_check_progress((*id).into(), progress).await?;
+        }
+        Ok(())
+    }
     async fn stream_all(
         &self,
     ) -> anyhow::Result<BoxStream<'_, anyhow::Result<(TorrentId, SerializedTorrent)>>>;

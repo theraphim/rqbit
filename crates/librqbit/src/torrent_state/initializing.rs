@@ -8,20 +8,22 @@ use std::{
 
 use anyhow::Context;
 
+use parking_lot::Mutex;
 use rand::{RngExt, seq::IteratorRandom};
 use size_format::SizeFormatterBinary as SF;
+use tokio::sync::Notify;
 use tracing::{info, trace, warn};
 
 use crate::{
     api::TorrentIdOrHash,
     bitv::BitV,
-    bitv_factory::BitVFactory,
+    bitv_factory::{BitVFactory, CheckProgress},
     chunk_tracker::{ChunkTracker, compute_selected_pieces},
-    file_ops::FileOps,
+    file_ops::{FileOps, InitialCheckResult},
     type_aliases::{BF, FileStorage},
 };
 
-const MAX_FASTRESUME_CHECKS: usize = 64;
+pub(crate) const MAX_FASTRESUME_CHECKS: usize = 64;
 
 use super::{ManagedTorrentShared, TorrentMetadata, paused::TorrentStatePaused};
 
@@ -33,6 +35,8 @@ pub struct TorrentStateInitializing {
     pub(crate) checked_bytes: AtomicU64,
     pause_requested: AtomicBool,
     check_running: AtomicBool,
+    check_progress: Mutex<Option<CheckProgress>>,
+    check_finished_notify: Notify,
     previously_errored: bool,
 }
 
@@ -52,6 +56,8 @@ impl TorrentStateInitializing {
             checked_bytes: AtomicU64::new(0),
             pause_requested: AtomicBool::new(false),
             check_running: AtomicBool::new(false),
+            check_progress: Mutex::new(None),
+            check_finished_notify: Notify::new(),
             previously_errored,
         }
     }
@@ -79,8 +85,29 @@ impl TorrentStateInitializing {
             .is_ok()
     }
 
+    pub(crate) fn is_check_running(&self) -> bool {
+        self.check_running.load(Ordering::Acquire)
+    }
+
     pub(crate) fn finish_check(&self) {
         self.check_running.store(false, Ordering::Release);
+        self.check_finished_notify.notify_waiters();
+    }
+
+    pub(crate) fn check_progress_snapshot(&self) -> Option<CheckProgress> {
+        self.check_progress.lock().clone()
+    }
+
+    pub(crate) async fn wait_check_finished(&self) {
+        loop {
+            let notified = self.check_finished_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_check_running() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     async fn validate_fastresume(
@@ -179,6 +206,7 @@ impl TorrentStateInitializing {
             if let Err(e) = bitv_factory.clear(self.shared.id.into()).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
             }
+            *self.check_progress.lock() = None;
             self.checked_bytes.store(0, Ordering::Relaxed);
             return None;
         }
@@ -186,7 +214,11 @@ impl TorrentStateInitializing {
         Some(hp)
     }
 
-    pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
+    pub async fn check(&self) -> anyhow::Result<Option<TorrentStatePaused>> {
+        if self.is_pause_requested() {
+            return Ok(None);
+        }
+
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self
             .shared
@@ -199,6 +231,7 @@ impl TorrentStateInitializing {
             if let Err(e) = bitv_factory.clear(id).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
             }
+            *self.check_progress.lock() = None;
             None
         } else {
             bitv_factory
@@ -212,19 +245,113 @@ impl TorrentStateInitializing {
         let have_pieces = match have_pieces {
             Some(h) => h,
             None => {
-                info!("Doing initial checksum validation, this might take a while...");
-                let have_pieces = self
+                let mem_cp = self.check_progress.lock().clone();
+                let resume_cp = match mem_cp {
+                    Some(cp) => Some(cp),
+                    None => match bitv_factory.load_check_progress(id).await {
+                        Ok(cp) => cp,
+                        Err(e) => {
+                            warn!(
+                                id = ?self.shared.id,
+                                info_hash = ?self.shared.info_hash,
+                                error = ?e,
+                                "error loading check_progress, starting from piece 0"
+                            );
+                            None
+                        }
+                    },
+                };
+
+                let lengths = self.metadata.lengths();
+                let total_pieces = lengths.total_pieces();
+                let expected_bytes = lengths.piece_bitfield_bytes();
+                let resume_cp = match resume_cp {
+                    Some(cp)
+                        if cp.next_piece <= total_pieces
+                            && cp.have_pieces.len() == expected_bytes =>
+                    {
+                        Some(cp)
+                    }
+                    Some(cp) => {
+                        warn!(
+                            id = ?self.shared.id,
+                            info_hash = ?self.shared.info_hash,
+                            next_piece = cp.next_piece,
+                            total_pieces,
+                            bytes = cp.have_pieces.len(),
+                            expected_bytes,
+                            "ignoring incompatible check_progress, clearing"
+                        );
+                        *self.check_progress.lock() = None;
+                        if let Err(e) = bitv_factory.clear_check_progress(id).await {
+                            warn!(
+                                id = ?self.shared.id,
+                                info_hash = ?self.shared.info_hash,
+                                error = ?e,
+                                "error clearing invalid check_progress"
+                            );
+                        }
+                        None
+                    }
+                    None => None,
+                };
+
+                if let Some(cp) = resume_cp.as_ref().filter(|cp| cp.next_piece > 0) {
+                    if let Some(idx) = lengths.validate_piece_index(cp.next_piece) {
+                        self.checked_bytes
+                            .store(lengths.piece_offset(idx), Ordering::Relaxed);
+                    } else {
+                        self.checked_bytes
+                            .store(lengths.total_length(), Ordering::Relaxed);
+                    }
+                    info!(
+                        "Resuming initial checksum validation from piece {}/{}...",
+                        cp.next_piece, total_pieces
+                    );
+                } else {
+                    info!("Doing initial checksum validation, this might take a while...");
+                }
+
+                let check_res = self
                     .shared
                     .spawner
                     .block_in_place_with_semaphore(|| {
                         FileOps::new(&self.metadata.info, &self.files, &self.metadata.file_infos)
-                            .initial_check(&self.checked_bytes, &self.pause_requested)
+                            .initial_check(
+                                &self.checked_bytes,
+                                &self.pause_requested,
+                                resume_cp,
+                                |next_piece, bf| {
+                                    *self.check_progress.lock() = Some(CheckProgress {
+                                        next_piece,
+                                        have_pieces: bf.as_raw_slice().to_vec(),
+                                    });
+                                },
+                            )
                     })
                     .await?;
-                bitv_factory
-                    .store_initial_check(id, have_pieces)
-                    .await
-                    .context("error storing initial check bitfield")?
+
+                match check_res {
+                    InitialCheckResult::Paused(cp) => {
+                        *self.check_progress.lock() = Some(cp.clone());
+                        if let Err(e) = bitv_factory.store_check_progress(id, &cp).await {
+                            warn!(
+                                id = ?self.shared.id,
+                                info_hash = ?self.shared.info_hash,
+                                error = ?e,
+                                "error storing check progress"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    InitialCheckResult::Completed(have_pieces) => {
+                        *self.check_progress.lock() = None;
+                        bitv_factory
+                            .store_initial_check(id, have_pieces)
+                            .await
+                            .context("error storing initial check bitfield")?
+                    }
+                }
             }
         };
 
@@ -299,6 +426,6 @@ impl TorrentStateInitializing {
             chunk_tracker,
             streams: Arc::new(Default::default()),
         };
-        Ok(paused)
+        Ok(Some(paused))
     }
 }

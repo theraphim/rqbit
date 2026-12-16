@@ -282,6 +282,15 @@ impl ManagedTorrent {
         }
     }
 
+    /// Get the initializing state if the torrent is initializing.
+    pub(crate) fn initializing(&self) -> Option<Arc<TorrentStateInitializing>> {
+        let g = self.locked.read();
+        match &g.state {
+            ManagedTorrentState::Initializing(init) => Some(init.clone()),
+            _ => None,
+        }
+    }
+
     /// Get the live state if the torrent is live.
     pub fn live(&self) -> Option<Arc<TorrentStateLive>> {
         let g = self.locked.read();
@@ -375,6 +384,14 @@ impl ManagedTorrent {
                         "initialize_and_start",
                         token.clone(),
                         async move {
+                            struct CheckGuard(Arc<TorrentStateInitializing>);
+                            impl Drop for CheckGuard {
+                                fn drop(&mut self) {
+                                    self.0.finish_check();
+                                }
+                            }
+                            let _check_guard = CheckGuard(init.clone());
+
                             let concurrent_init_semaphore =
                                 session.concurrent_initialize_semaphore.clone();
                             let _permit = concurrent_init_semaphore
@@ -383,10 +400,10 @@ impl ManagedTorrent {
                                 .context("bug: concurrent init semaphore was closed")?;
 
                             let check_result = init.check().await;
-                            init.finish_check();
+                            drop(_check_guard);
 
                             match check_result {
-                                Ok(paused) => {
+                                Ok(Some(paused)) => {
                                     let mut g = t.locked.write();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
@@ -396,17 +413,41 @@ impl ManagedTorrent {
                                         return Ok(());
                                     }
 
+                                    let should_start_paused = g.paused;
+                                    let peer_rx = if !should_start_paused {
+                                        peer_rx.or_else(|| {
+                                            session.make_peer_rx_managed_torrent(&t, true)
+                                        })
+                                    } else {
+                                        peer_rx
+                                    };
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
-                                    _start(&t, peer_rx, start_paused, session, Some(g), token)
+                                    _start(
+                                        &t,
+                                        peer_rx,
+                                        should_start_paused,
+                                        session,
+                                        Some(g),
+                                        token,
+                                    )
+                                }
+                                Ok(None) => {
+                                    debug!("initial check paused");
+                                    let g = t.locked.write();
+                                    if !g.paused
+                                        && matches!(&g.state, ManagedTorrentState::Initializing(cur) if Arc::ptr_eq(cur, &init))
+                                    {
+                                        let peer_rx = peer_rx.or_else(|| {
+                                            session.make_peer_rx_managed_torrent(&t, true)
+                                        });
+                                        return _start(&t, peer_rx, false, session, Some(g), token);
+                                    }
+                                    drop(g);
+                                    t.state_change_notify.notify_waiters();
+                                    Ok(())
                                 }
                                 Err(err) => {
-                                    if init.is_pause_requested() {
-                                        debug!("initial check paused");
-                                        t.state_change_notify.notify_waiters();
-                                        return Ok(());
-                                    }
-
                                     let result = anyhow::anyhow!("{:?}", err);
                                     t.locked.write().state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
