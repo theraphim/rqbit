@@ -1,14 +1,18 @@
 use std::path::PathBuf;
 
 use crate::{
-    api::TorrentIdOrHash, bitv::BitV, bitv_factory::BitVFactory, session::TorrentId,
-    torrent_state::ManagedTorrentHandle, type_aliases::BF,
+    api::TorrentIdOrHash,
+    bitv::BitV,
+    bitv_factory::{BitVFactory, CheckProgress},
+    session::TorrentId,
+    torrent_state::ManagedTorrentHandle,
+    type_aliases::BF,
 };
 use anyhow::Context;
 use futures::{StreamExt, stream::BoxStream};
 use librqbit_core::{Id20, spawn_utils::spawn};
 use sqlx::{Pool, Postgres};
-use tracing::debug_span;
+use tracing::{debug_span, warn};
 
 use super::{SerializedTorrent, SessionPersistenceStore};
 
@@ -89,8 +93,57 @@ impl PostgresSessionStorage {
         exec!(
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS uploaded_bytes BIGINT NOT NULL DEFAULT 0"
         );
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS check_progress BYTEA");
 
         Ok(Self { pool })
+    }
+
+    async fn exec_by_id_or_hash(
+        &self,
+        id: TorrentIdOrHash,
+        by_id_sql: &'static str,
+        by_hash_sql: &'static str,
+        bytes: Option<&[u8]>,
+    ) -> anyhow::Result<()> {
+        match (id, bytes) {
+            (TorrentIdOrHash::Id(id), Some(bytes)) => {
+                let id: i32 = id.try_into()?;
+                sqlx::query(by_id_sql)
+                    .bind(bytes)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await
+                    .context(by_id_sql)
+                    .context("error executing query")?;
+            }
+            (TorrentIdOrHash::Hash(h), Some(bytes)) => {
+                sqlx::query(by_hash_sql)
+                    .bind(bytes)
+                    .bind(&h.0[..])
+                    .execute(&self.pool)
+                    .await
+                    .context(by_hash_sql)
+                    .context("error executing query")?;
+            }
+            (TorrentIdOrHash::Id(id), None) => {
+                let id: i32 = id.try_into()?;
+                sqlx::query(by_id_sql)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await
+                    .context(by_id_sql)
+                    .context("error executing query")?;
+            }
+            (TorrentIdOrHash::Hash(h), None) => {
+                sqlx::query(by_hash_sql)
+                    .bind(&h.0[..])
+                    .execute(&self.pool)
+                    .await
+                    .context(by_hash_sql)
+                    .context("error executing query")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -211,6 +264,33 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         tx.commit()
             .await
             .context("error committing uploaded_bytes transaction")?;
+        Ok(())
+    }
+
+    async fn update_check_progress(
+        &self,
+        updates: &[(TorrentId, CheckProgress)],
+    ) -> anyhow::Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("error starting postgres transaction")?;
+        for (id, progress) in updates {
+            let id: i32 = (*id).try_into()?;
+            sqlx::query("UPDATE torrents SET check_progress = $1 WHERE id = $2")
+                .bind(progress.to_bytes())
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .context("error executing UPDATE torrents check_progress")?;
+        }
+        tx.commit()
+            .await
+            .context("error committing check_progress transaction")?;
         Ok(())
     }
 
@@ -347,39 +427,98 @@ impl BitVFactory for PostgresSessionStorage {
         id: TorrentIdOrHash,
         b: BF,
     ) -> anyhow::Result<Box<dyn BitV>> {
-        let mut bf = PgBitfield {
+        self.exec_by_id_or_hash(
+            id,
+            "UPDATE torrents SET have_bitfield = $1, check_progress = NULL WHERE id = $2",
+            "UPDATE torrents SET have_bitfield = $1, check_progress = NULL WHERE info_hash = $2",
+            Some(b.as_raw_slice()),
+        )
+        .await?;
+        Ok(PgBitfield {
             torrent_id: id,
             inmem: b,
             pool: self.pool.clone(),
-        };
-        bf.flush(false)?;
-        Ok(bf.into_dyn())
+        }
+        .into_dyn())
     }
 
     async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
-        macro_rules! exec {
-            ($q:expr, $v:expr) => {
-                sqlx::query($q)
-                    .bind($v)
-                    .execute(&self.pool)
-                    .await
-                    .context($q)
-                    .context("error executing query")?
-            };
+        self.exec_by_id_or_hash(
+            id,
+            "UPDATE torrents SET have_bitfield = NULL, check_progress = NULL WHERE id = $1",
+            "UPDATE torrents SET have_bitfield = NULL, check_progress = NULL WHERE info_hash = $1",
+            None,
+        )
+        .await
+    }
+
+    async fn load_check_progress(
+        &self,
+        id: TorrentIdOrHash,
+    ) -> anyhow::Result<Option<CheckProgress>> {
+        #[derive(sqlx::FromRow)]
+        struct CheckProgressRow {
+            check_progress: Option<Vec<u8>>,
         }
 
-        match id {
+        let row: Option<CheckProgressRow> = match id {
             TorrentIdOrHash::Id(id) => {
                 let id: i32 = id.try_into()?;
-                exec!("UPDATE torrents SET have_bitfield = NULL WHERE id = $1", id);
+                sqlx::query_as("SELECT check_progress FROM torrents WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .context("SELECT check_progress FROM torrents WHERE id = $1")
+                    .context("error executing query")?
             }
             TorrentIdOrHash::Hash(h) => {
-                exec!(
-                    "UPDATE torrents SET have_bitfield = NULL WHERE info_hash = $1",
-                    &h.0[..]
-                );
+                sqlx::query_as("SELECT check_progress FROM torrents WHERE info_hash = $1")
+                    .bind(&h.0[..])
+                    .fetch_optional(&self.pool)
+                    .await
+                    .context("SELECT check_progress FROM torrents WHERE info_hash = $1")
+                    .context("error executing query")?
+            }
+        };
+
+        let Some(CheckProgressRow {
+            check_progress: Some(data),
+        }) = row
+        else {
+            return Ok(None);
+        };
+
+        match CheckProgress::from_bytes(&data) {
+            Some(cp) => Ok(Some(cp)),
+            None => {
+                warn!(?id, "ignoring malformed check_progress in postgres");
+                Ok(None)
             }
         }
-        Ok(())
+    }
+
+    async fn store_check_progress(
+        &self,
+        id: TorrentIdOrHash,
+        progress: &CheckProgress,
+    ) -> anyhow::Result<()> {
+        let bytes = progress.to_bytes();
+        self.exec_by_id_or_hash(
+            id,
+            "UPDATE torrents SET check_progress = $1 WHERE id = $2",
+            "UPDATE torrents SET check_progress = $1 WHERE info_hash = $2",
+            Some(&bytes),
+        )
+        .await
+    }
+
+    async fn clear_check_progress(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
+        self.exec_by_id_or_hash(
+            id,
+            "UPDATE torrents SET check_progress = NULL WHERE id = $1",
+            "UPDATE torrents SET check_progress = NULL WHERE info_hash = $1",
+            None,
+        )
+        .await
     }
 }
