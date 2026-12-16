@@ -141,6 +141,13 @@ struct Opts {
     #[arg(long = "dht-bootstrap-addrs", env = "RQBIT_DHT_BOOTSTRAP")]
     dht_bootstrap_addrs: Option<String>,
 
+    /// UDP port for the DHT listener.
+    ///
+    /// If unset, rqbit reuses the persisted DHT port (when DHT persistence is enabled)
+    /// or binds an ephemeral port.
+    #[arg(long = "dht-port", env = "RQBIT_DHT_PORT")]
+    dht_port: Option<u16>,
+
     /// The connect timeout, e.g. 1s, 1.5s, 100ms etc.
     #[arg(long = "peer-connect-timeout", value_parser = parse_duration::parse, default_value="2s", env="RQBIT_PEER_CONNECT_TIMEOUT")]
     peer_connect_timeout: Duration,
@@ -636,7 +643,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                 .dht_bootstrap_addrs
                 .as_ref()
                 .map(|s| s.split(",").map(|v| v.to_string()).collect()),
-            port: None,
+            port: opts.dht_port,
             persistence,
         })
     };
@@ -1254,5 +1261,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_opts_dht_port() {
+        use clap::Parser;
+
+        let opts = crate::Opts::try_parse_from([
+            "rqbit",
+            "--dht-port",
+            "21782",
+            "server",
+            "start",
+            "/tmp",
+        ])
+        .expect("--dht-port should parse");
+        assert_eq!(opts.dht_port, Some(21782));
+
+        let default_opts = crate::Opts::try_parse_from(["rqbit", "server", "start", "/tmp"])
+            .expect("default opts without --dht-port should parse");
+        assert_eq!(default_opts.dht_port, None);
     }
 }
