@@ -8,7 +8,7 @@ use std::{
 use crate::{
     api::TorrentIdOrHash,
     bitv::{BitV, DiskBackedBitV},
-    bitv_factory::BitVFactory,
+    bitv_factory::{BitVFactory, CheckProgress},
     session::TorrentId,
     spawn_utils::BlockingSpawner,
     storage::filesystem::FilesystemStorageFactory,
@@ -122,6 +122,11 @@ impl JsonSessionPersistenceStore {
         self.output_folder.join(format!("{info_hash:?}.bitv"))
     }
 
+    fn check_progress_filename(&self, info_hash: &Id20) -> PathBuf {
+        self.output_folder
+            .join(format!("{}.check_progress", info_hash.as_string()))
+    }
+
     async fn update_db(
         &self,
         id: TorrentId,
@@ -193,10 +198,9 @@ impl BitVFactory for JsonSessionPersistenceStore {
 
     async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
         let h = self.to_hash(id).await?;
-        let filename = self.bitv_filename(&h);
-        tokio::fs::remove_file(&filename)
-            .await
-            .with_context(|| format!("error removing {filename:?}"))
+        remove_file_ignoring_not_found(&self.bitv_filename(&h)).await?;
+        remove_file_ignoring_not_found(&self.check_progress_filename(&h)).await?;
+        Ok(())
     }
 
     async fn store_initial_check(
@@ -207,11 +211,53 @@ impl BitVFactory for JsonSessionPersistenceStore {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
         atomic_write_file(&filename, b.as_raw_slice()).await?;
+        remove_file_ignoring_not_found(&self.check_progress_filename(&h)).await?;
         trace!(?filename, "stored initial check bitfield");
         Ok(DiskBackedBitV::new(filename.clone(), self.spawner.clone())
             .await
             .with_context(|| format!("error constructing MmapBitV from file {filename:?}"))?
             .into_dyn())
+    }
+
+    async fn load_check_progress(
+        &self,
+        id: TorrentIdOrHash,
+    ) -> anyhow::Result<Option<CheckProgress>> {
+        let h = self.to_hash(id).await?;
+        let filename = self.check_progress_filename(&h);
+        let data = match tokio::fs::read(&filename).await {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("error reading {filename:?}")),
+        };
+        match CheckProgress::from_bytes(&data) {
+            Some(cp) => Ok(Some(cp)),
+            None => {
+                warn!(?filename, "ignoring malformed check_progress file");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn store_check_progress(
+        &self,
+        id: TorrentIdOrHash,
+        progress: &CheckProgress,
+    ) -> anyhow::Result<()> {
+        let h = self.to_hash(id).await?;
+        let filename = self.check_progress_filename(&h);
+        atomic_write_file(&filename, &progress.to_bytes()).await?;
+        trace!(
+            ?filename,
+            next_piece = progress.next_piece,
+            "stored check progress"
+        );
+        Ok(())
+    }
+
+    async fn clear_check_progress(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
+        let h = self.to_hash(id).await?;
+        remove_file_ignoring_not_found(&self.check_progress_filename(&h)).await
     }
 }
 
@@ -232,11 +278,12 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
             for tf in [
                 self.torrent_bytes_filename(&t.info_hash),
                 self.bitv_filename(&t.info_hash),
+                self.check_progress_filename(&t.info_hash),
             ] {
-                if let Err(e) = tokio::fs::remove_file(&tf).await {
-                    warn!(error=?e, filename=?tf, "error removing");
-                } else {
-                    debug!(filename=?tf, "removed");
+                match tokio::fs::remove_file(&tf).await {
+                    Ok(()) => debug!(filename=?tf, "removed"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!(error=?e, filename=?tf, "error removing"),
                 }
             }
         } else {
@@ -377,6 +424,14 @@ async fn atomic_write_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn remove_file_ignoring_not_found(path: &Path) -> anyhow::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("error removing {path:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +550,49 @@ mod tests {
         let st2 = reloaded.get(2).await.unwrap();
         assert_eq!(st2.uploaded_bytes, 123);
         assert!(st2.is_paused);
+    }
+
+    #[tokio::test]
+    async fn test_json_check_progress_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            JsonSessionPersistenceStore::new(dir.path().to_path_buf(), BlockingSpawner::new(1))
+                .await
+                .unwrap();
+
+        let hash: Id20 = "08ada5a7a6183aae1e09d831df6748d566095a10".parse().unwrap();
+        let id = TorrentIdOrHash::Hash(hash);
+
+        assert_eq!(store.load_check_progress(id).await.unwrap(), None);
+        store.clear_check_progress(id).await.unwrap();
+        store.clear(id).await.unwrap();
+
+        let cp = CheckProgress {
+            next_piece: 7,
+            have_pieces: vec![0b1101_0010],
+        };
+        store.store_check_progress(id, &cp).await.unwrap();
+        assert_eq!(store.load_check_progress(id).await.unwrap(), Some(cp));
+
+        // Corrupt file should warn and return None instead of failing.
+        std::fs::write(store.check_progress_filename(&hash), b"corrupt").unwrap();
+        assert_eq!(store.load_check_progress(id).await.unwrap(), None);
+
+        // store_initial_check removes check_progress after writing .bitv.
+        let bf = BF::from_boxed_slice(vec![0xff].into_boxed_slice());
+        store.store_initial_check(id, bf).await.unwrap();
+        assert!(!store.check_progress_filename(&hash).exists());
+        assert!(store.bitv_filename(&hash).exists());
+
+        // clear removes both .bitv and .check_progress and tolerates missing files.
+        let cp2 = CheckProgress {
+            next_piece: 3,
+            have_pieces: vec![0x80],
+        };
+        store.store_check_progress(id, &cp2).await.unwrap();
+        store.clear(id).await.unwrap();
+        assert!(!store.check_progress_filename(&hash).exists());
+        assert!(!store.bitv_filename(&hash).exists());
+        store.clear(id).await.unwrap();
     }
 }

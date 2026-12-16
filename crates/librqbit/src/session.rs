@@ -15,7 +15,7 @@ use crate::{
     ApiError, CreateTorrentOptions, FileInfos, ManagedTorrent, ManagedTorrentShared,
     api::TorrentIdOrHash,
     api_error::WithStatus,
-    bitv_factory::{BitVFactory, NonPersistentBitVFactory},
+    bitv_factory::{BitVFactory, CheckProgress, NonPersistentBitVFactory},
     create_torrent,
     create_torrent_file::CreateTorrentResult,
     dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
@@ -913,7 +913,7 @@ impl Session {
             }
 
             session.start_speed_estimator_updater();
-            session.start_uploaded_bytes_flusher();
+            session.start_persistence_flusher();
 
             Ok(session)
         }
@@ -1078,23 +1078,43 @@ impl Session {
         self.root_span.as_ref().and_then(|s| s.id())
     }
 
-    pub async fn flush_uploaded_bytes(&self) {
+    pub async fn flush_persistence_state(&self) {
         let Some(p) = self.persistence.as_ref() else {
             return;
         };
-        let updates: Vec<(TorrentId, u64)> = self
-            .db
-            .read()
-            .torrents
-            .iter()
-            .map(|(id, t)| (*id, t.uploaded_bytes()))
-            .collect();
-        if let Err(e) = p.update_uploaded_bytes(&updates).await {
+        let (uploaded_updates, check_updates) = {
+            let db = self.db.read();
+            let uploaded_updates: Vec<(TorrentId, u64)> = db
+                .torrents
+                .iter()
+                .map(|(id, t)| (*id, t.uploaded_bytes()))
+                .collect();
+            let check_updates: Vec<(TorrentId, CheckProgress)> = db
+                .torrents
+                .iter()
+                .filter_map(|(&id, t)| {
+                    t.initializing()
+                        .and_then(|init| init.check_progress_snapshot())
+                        .map(|cp| (id, cp))
+                })
+                .collect();
+            (uploaded_updates, check_updates)
+        };
+        if let Err(e) = p.update_uploaded_bytes(&uploaded_updates).await {
             warn!(storage = ?p, "error flushing uploaded_bytes: {e:#}");
+        }
+        if !check_updates.is_empty()
+            && let Err(e) = p.update_check_progress(&check_updates).await
+        {
+            warn!(storage = ?p, "error flushing check_progress: {e:#}");
         }
     }
 
-    fn start_uploaded_bytes_flusher(self: &Arc<Self>) {
+    pub async fn flush_uploaded_bytes(&self) {
+        self.flush_persistence_state().await;
+    }
+
+    fn start_persistence_flusher(self: &Arc<Self>) {
         if self.persistence.is_none() {
             return;
         }
@@ -1107,7 +1127,8 @@ impl Session {
             // Skip the immediate first tick.
             interval.tick().await;
 
-            let mut last_flushed: HashMap<TorrentId, u64> = HashMap::new();
+            let mut last_flushed_uploaded: HashMap<TorrentId, u64> = HashMap::new();
+            let mut last_flushed_check_piece: HashMap<TorrentId, u32> = HashMap::new();
             loop {
                 tokio::select! {
                     biased;
@@ -1122,34 +1143,56 @@ impl Session {
                     break;
                 };
 
-                let (active_ids, dirty): (HashSet<TorrentId>, Vec<(TorrentId, u64)>) = {
+                let (active_ids, initializing_ids, dirty_uploaded, dirty_check) = {
                     let db = session.db.read();
-                    let active_ids = db.torrents.keys().copied().collect();
-                    let dirty = db
-                        .torrents
-                        .iter()
-                        .filter_map(|(&id, torrent)| {
-                            let uploaded = torrent.uploaded_bytes();
-                            let prev = last_flushed.get(&id).copied().unwrap_or(0);
-                            (uploaded != prev).then_some((id, uploaded))
-                        })
-                        .collect();
-                    (active_ids, dirty)
+                    let active_ids: HashSet<TorrentId> = db.torrents.keys().copied().collect();
+                    let mut initializing_ids = HashSet::new();
+                    let mut dirty_uploaded = Vec::new();
+                    let mut dirty_check = Vec::new();
+
+                    for (&id, torrent) in &db.torrents {
+                        let uploaded = torrent.uploaded_bytes();
+                        let prev_uploaded = last_flushed_uploaded.get(&id).copied().unwrap_or(0);
+                        if uploaded != prev_uploaded {
+                            dirty_uploaded.push((id, uploaded));
+                        }
+
+                        if let Some(init) = torrent.initializing() {
+                            initializing_ids.insert(id);
+                            if let Some(cp) = init.check_progress_snapshot() {
+                                let prev_piece = last_flushed_check_piece.get(&id).copied();
+                                if cp.next_piece > 0 && prev_piece != Some(cp.next_piece) {
+                                    dirty_check.push((id, cp));
+                                }
+                            }
+                        }
+                    }
+
+                    (active_ids, initializing_ids, dirty_uploaded, dirty_check)
                 };
-                last_flushed.retain(|id, _| active_ids.contains(id));
+                last_flushed_uploaded.retain(|id, _| active_ids.contains(id));
+                last_flushed_check_piece.retain(|id, _| initializing_ids.contains(id));
 
                 // Drop strong Arc before awaiting I/O so we don't retain Session across drop.
                 drop(session);
 
-                if dirty.is_empty() {
-                    continue;
+                if !dirty_uploaded.is_empty() {
+                    if let Err(e) = persistence.update_uploaded_bytes(&dirty_uploaded).await {
+                        warn!(storage = ?persistence, "error flushing uploaded_bytes: {e:#}");
+                    } else {
+                        for (id, uploaded) in dirty_uploaded {
+                            last_flushed_uploaded.insert(id, uploaded);
+                        }
+                    }
                 }
 
-                if let Err(e) = persistence.update_uploaded_bytes(&dirty).await {
-                    warn!(storage = ?persistence, "error flushing uploaded_bytes: {e:#}");
-                } else {
-                    for (id, uploaded) in dirty {
-                        last_flushed.insert(id, uploaded);
+                if !dirty_check.is_empty() {
+                    if let Err(e) = persistence.update_check_progress(&dirty_check).await {
+                        warn!(storage = ?persistence, "error flushing check_progress: {e:#}");
+                    } else {
+                        for (id, cp) in dirty_check {
+                            last_flushed_check_piece.insert(id, cp.next_piece);
+                        }
                     }
                 }
             }
@@ -1165,12 +1208,23 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        for torrent in torrents {
+        for torrent in &torrents {
             if let Err(e) = torrent.pause_internal() {
                 debug!("error pausing torrent: {e:#}");
             }
         }
-        self.flush_uploaded_bytes().await;
+        let inits: Vec<_> = torrents.iter().filter_map(|t| t.initializing()).collect();
+        if !inits.is_empty()
+            && tokio::time::timeout(
+                Duration::from_secs(5),
+                futures::future::join_all(inits.iter().map(|i| i.wait_check_finished())),
+            )
+            .await
+            .is_err()
+        {
+            warn!("timed out waiting for initial checks to pause during session stop");
+        }
+        self.flush_persistence_state().await;
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
