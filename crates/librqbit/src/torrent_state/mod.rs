@@ -41,7 +41,7 @@ use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
 use crate::limits::LimitsConfig;
-use crate::session::TorrentId;
+use crate::session::{PeerRxBundle, TRACKER_STOP_TIMEOUT, TorrentId};
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
 use crate::stream_connect::StreamConnector;
@@ -302,15 +302,20 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
 
         match g.state.take() {
-            ManagedTorrentState::Live(live) => {
-                if let Err(err) = live.pause() {
+            ManagedTorrentState::Live(live) => match live.pause_with_tracker() {
+                Ok((_paused, pending_stop)) => {
+                    if let Some(stop) = pending_stop {
+                        tokio::spawn(stop.announce_stopped(TRACKER_STOP_TIMEOUT));
+                    }
+                }
+                Err(err) => {
                     warn!(
                         id = self.shared.id,
                         info_hash = ?self.shared.info_hash,
                         "error pausing live torrent during fatal error handling: {err:#}",
                     );
                 }
-            }
+            },
             ManagedTorrentState::Error(e) => {
                 warn!(
                     id = self.shared.id,
@@ -337,12 +342,12 @@ impl ManagedTorrent {
     /// start_paused: if set, the torrent will initialize (check file integrity), but will not start
     pub(crate) fn start(
         self: &Arc<Self>,
-        peer_rx: Option<PeerStream>,
+        peer_rx: Option<PeerRxBundle>,
         start_paused: bool,
     ) -> anyhow::Result<()> {
         fn _start<'a>(
             t: &'a Arc<ManagedTorrent>,
-            peer_rx: Option<PeerStream>,
+            peer_rx: Option<PeerRxBundle>,
             start_paused: bool,
             session: Arc<Session>,
             g: Option<parking_lot::RwLockWriteGuard<'a, ManagedTorrentLocked>>,
@@ -417,13 +422,17 @@ impl ManagedTorrent {
                         return Ok(());
                     }
                     let paused = g.state.take().assert_paused();
+                    let (peer_stream, tracker_guard) = match peer_rx {
+                        Some(bundle) => (Some(bundle.stream), bundle.tracker),
+                        None => (None, None),
+                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    let live = TorrentStateLive::new(paused, tx, token.clone(), tracker_guard)?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 
                     spawn_fatal_errors_receiver(t, rx, token);
-                    if let Some(peer_rx) = peer_rx {
+                    if let Some(peer_rx) = peer_stream {
                         spawn_peer_adder(&live, peer_rx);
                     }
                     Ok(())
@@ -472,23 +481,23 @@ impl ManagedTorrent {
         self.locked.read().paused
     }
 
-    /// Pause the torrent if it's live.
-    pub(crate) fn pause(&self) -> anyhow::Result<()> {
+    /// Pause the torrent if it's live, returning any pending tracker stopped announce.
+    pub(crate) fn pause_with_tracker(&self) -> anyhow::Result<Option<PendingTrackerStop>> {
         let mut g = self.locked.write();
         match &g.state {
             ManagedTorrentState::Live(live) => {
-                let paused = live.pause()?;
+                let (paused, pending_stop) = live.pause_with_tracker()?;
                 g.state = ManagedTorrentState::Paused(paused);
                 g.paused = true;
                 self.state_change_notify.notify_waiters();
-                Ok(())
+                Ok(pending_stop)
             }
             ManagedTorrentState::Initializing(init) => {
                 let init = init.clone();
                 g.paused = true;
                 init.request_pause();
                 self.state_change_notify.notify_waiters();
-                Ok(())
+                Ok(None)
             }
             ManagedTorrentState::Paused(_) => {
                 bail!("torrent is already paused");
@@ -498,6 +507,12 @@ impl ManagedTorrent {
             }
             ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
         }
+    }
+
+    /// Pause the torrent if it's live.
+    #[allow(dead_code)]
+    pub(crate) fn pause(&self) -> anyhow::Result<()> {
+        self.pause_with_tracker().map(|_| ())
     }
 
     /// Get stats.

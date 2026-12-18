@@ -269,7 +269,8 @@ impl ChunkTracker {
         }
     }
 
-    pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
+    pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) -> bool {
+        let was_finished = self.hns.finished();
         let id = idx.get() as usize;
         // While its hash was being checked the piece was neither in-flight nor have, and
         // anything that queues "selected and not have" - update_only_files() re-selecting
@@ -284,6 +285,7 @@ impl ChunkTracker {
                 self.hns.needed_bytes -= len;
             }
         }
+        !was_finished && self.hns.finished()
     }
 
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {

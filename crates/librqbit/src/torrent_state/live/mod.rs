@@ -92,7 +92,7 @@ use crate::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
-    session::CheckedIncomingConnection,
+    session::{CheckedIncomingConnection, TRACKER_STOP_TIMEOUT},
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
@@ -172,6 +172,50 @@ impl TorrentStateLocked {
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) struct TrackerGuard(Option<tracker_comms::TrackerCommsHandle>);
+
+impl TrackerGuard {
+    pub(crate) fn new(handle: tracker_comms::TrackerCommsHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) fn notify_completed(&self) {
+        if let Some(handle) = &self.0 {
+            handle.notify_completed();
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<tracker_comms::TrackerCommsHandle> {
+        self.0.take()
+    }
+}
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take()
+            && handle.has_announced()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                handle
+                    .stop(Default::default(), TRACKER_STOP_TIMEOUT)
+                    .await;
+            });
+        }
+    }
+}
+
+pub(crate) struct PendingTrackerStop {
+    handle: tracker_comms::TrackerCommsHandle,
+    final_stats: tracker_comms::TrackerCommsStats,
+}
+
+impl PendingTrackerStop {
+    pub(crate) async fn announce_stopped(self, timeout: Duration) {
+        self.handle.stop(self.final_stats, timeout).await;
+    }
+}
+
 pub enum AddIncomingPeerResult {
     Added,
     AlreadyActive,
@@ -214,6 +258,8 @@ pub struct TorrentStateLive {
         ChunkInfo,
     )>,
     ratelimits: Limits,
+
+    tracker: Mutex<Option<TrackerGuard>>,
 }
 
 impl TorrentStateLive {
@@ -229,6 +275,7 @@ impl TorrentStateLive {
         paused: TorrentStatePaused,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
+        tracker: Option<TrackerGuard>,
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let session = paused
@@ -303,6 +350,7 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
+            tracker: Mutex::new(tracker),
         });
 
         state.spawn(
@@ -772,7 +820,9 @@ impl TorrentStateLive {
         self.finished_notify.notified().await;
     }
 
-    pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
+    pub(crate) fn pause_with_tracker(
+        &self,
+    ) -> anyhow::Result<(TorrentStatePaused, Option<PendingTrackerStop>)> {
         self.cancellation_token.cancel();
 
         let mut g = self.lock_write("pause");
@@ -786,14 +836,41 @@ impl TorrentStateLive {
             .context("bug: pausing already paused torrent")?;
         // into_chunks() will requeue any in-flight pieces
         let chunk_tracker = piece_tracker.into_chunks();
+        let files = self.files.take()?;
 
-        Ok(TorrentStatePaused {
-            shared: self.shared.clone(),
-            metadata: self.metadata.clone(),
-            files: self.files.take()?,
-            chunk_tracker,
-            streams: self.streams.clone(),
-        })
+        let pending_stop = self
+            .tracker
+            .lock()
+            .take()
+            .and_then(|mut guard| guard.take())
+            .map(|handle| {
+                let hns = chunk_tracker.get_hns();
+                PendingTrackerStop {
+                    handle,
+                    final_stats: tracker_comms::TrackerCommsStats {
+                        downloaded_bytes: hns.progress(),
+                        total_bytes: hns.total(),
+                        uploaded_bytes: self.stats.uploaded_bytes.load(Ordering::Relaxed),
+                        torrent_state: tracker_comms::TrackerCommsStatsState::Paused,
+                    },
+                }
+            });
+
+        Ok((
+            TorrentStatePaused {
+                shared: self.shared.clone(),
+                metadata: self.metadata.clone(),
+                files,
+                chunk_tracker,
+                streams: self.streams.clone(),
+            },
+            pending_stop,
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
+        self.pause_with_tracker().map(|(paused, _)| paused)
     }
 
     fn on_fatal_error(&self, e: anyhow::Error) -> anyhow::Result<()> {
@@ -847,7 +924,7 @@ impl TorrentStateLive {
             )
     }
 
-    fn on_piece_completed(&self, id: ValidPieceIndex) -> anyhow::Result<()> {
+    fn on_piece_completed(&self, id: ValidPieceIndex, became_finished: bool) -> anyhow::Result<()> {
         if let Err(e) = self.files.on_piece_completed(id) {
             debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
         }
@@ -883,13 +960,18 @@ impl TorrentStateLive {
             }
             self.finished_notify.notify_waiters();
 
-            if !self.has_active_streams_unfinished_files(locked) {
-                // prevent deadlocks.
-                drop(g);
+            let should_disconnect = !self.has_active_streams_unfinished_files(locked);
+            drop(g);
+            if should_disconnect {
                 // There is not point being connected to peers that have all the torrent, when
                 // we don't need anything from them, and they don't need anything from us.
                 self.disconnect_all_peers_that_have_full_torrent();
             }
+        } else {
+            drop(g);
+        }
+        if became_finished && let Some(tracker) = self.tracker.lock().as_ref() {
+            tracker.notify_completed();
         }
         Ok(())
     }
@@ -1928,11 +2010,11 @@ impl PeerHandler {
                 .with_context(|| format!("error checking piece={index}"))?
             {
                 true => {
-                    {
+                    let became_finished = {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_pieces_mut()?
-                            .mark_piece_hash_ok(chunk_info.piece_index);
-                    }
+                            .mark_piece_hash_ok(chunk_info.piece_index)
+                    };
 
                     // Global piece counters.
                     let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
@@ -1964,7 +2046,7 @@ impl PeerHandler {
 
                     trace!(piece = index, "successfully downloaded and verified");
 
-                    state.on_piece_completed(chunk_info.piece_index)?;
+                    state.on_piece_completed(chunk_info.piece_index, became_finished)?;
 
                     state.transmit_haves(chunk_info.piece_index);
                 }
