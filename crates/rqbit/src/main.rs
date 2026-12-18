@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -174,6 +174,11 @@ struct Opts {
         env = "RQBIT_EXPERIMENTAL_UTP_LISTEN_ENABLE"
     )]
     enable_utp_listen: bool,
+
+    /// Maximum number of concurrent active uTP streams across the session.
+    /// Defaults to 512.
+    #[arg(long = "utp-max-streams", env = "RQBIT_UTP_MAX_STREAMS")]
+    utp_max_streams: Option<NonZeroUsize>,
 
     /// The port to listen for incoming connections (applies to both TCP and uTP).
     ///
@@ -618,6 +623,12 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         mode,
         listen_addr: (opts.listen_ip, opts.listen_port.unwrap_or(0)).into(),
         enable_upnp_port_forwarding: !opts.disable_upnp_port_forward,
+        utp_opts: opts.utp_max_streams.map(|max_live_vsocks| {
+            librqbit::librqbit_utp::SocketOpts {
+                max_live_vsocks: Some(max_live_vsocks),
+                ..Default::default()
+            }
+        }),
         announce_port: opts.announce_port,
         ipv4_only: opts.ipv4_only,
         ..Default::default()
@@ -1254,5 +1265,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_opts_utp_max_streams() {
+        use std::num::NonZeroUsize;
+
+        use clap::Parser;
+
+        use crate::Opts;
+
+        let default_opts = Opts::try_parse_from(["rqbit", "server", "start", "/tmp/out"])
+            .expect("default parse should pass");
+        assert_eq!(default_opts.utp_max_streams, None);
+
+        let custom_opts = Opts::try_parse_from([
+            "rqbit",
+            "--utp-max-streams",
+            "1024",
+            "server",
+            "start",
+            "/tmp/out",
+        ])
+        .expect("custom utp-max-streams parse should pass");
+        assert_eq!(custom_opts.utp_max_streams, NonZeroUsize::new(1024));
+
+        assert!(
+            Opts::try_parse_from([
+                "rqbit",
+                "--utp-max-streams",
+                "0",
+                "server",
+                "start",
+                "/tmp/out",
+            ])
+            .is_err(),
+            "zero utp-max-streams must fail to parse"
+        );
     }
 }

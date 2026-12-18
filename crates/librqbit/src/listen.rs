@@ -1,5 +1,6 @@
 use std::{
     net::{Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -29,6 +30,7 @@ pub enum ListenerMode {
 }
 
 pub const DEFAULT_MAX_PENDING_INCOMING_HANDSHAKE_CHECKS: usize = 256;
+pub const DEFAULT_UTP_MAX_STREAMS: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 
 impl ListenerMode {
     pub fn tcp_enabled(&self) -> bool {
@@ -74,6 +76,21 @@ impl Default for ListenerOptions {
     }
 }
 
+fn resolve_utp_opts(
+    utp_opts: Option<librqbit_utp::SocketOpts>,
+    parent_span: Option<tracing::Id>,
+    cancellation_token: CancellationToken,
+) -> librqbit_utp::SocketOpts {
+    let mut utp_opts = utp_opts.unwrap_or_default();
+    utp_opts
+        .max_live_vsocks
+        .get_or_insert(DEFAULT_UTP_MAX_STREAMS);
+    utp_opts.cancellation_token = cancellation_token;
+    utp_opts.parent_span = parent_span;
+    utp_opts.dont_wait_for_lastack = true;
+    utp_opts
+}
+
 impl ListenerOptions {
     pub(crate) async fn start(
         mut self,
@@ -81,10 +98,7 @@ impl ListenerOptions {
         cancellation_token: CancellationToken,
         bind_device: Option<&BindDevice>,
     ) -> anyhow::Result<ListenResult> {
-        let mut utp_opts = self.utp_opts.take().unwrap_or_default();
-        utp_opts.cancellation_token = cancellation_token.clone();
-        utp_opts.parent_span = parent_span;
-        utp_opts.dont_wait_for_lastack = true;
+        let utp_opts = resolve_utp_opts(self.utp_opts.take(), parent_span, cancellation_token);
 
         let mut listen_addr = if self.ipv4_only {
             if self.listen_addr.is_ipv6() && self.listen_addr.ip().is_unspecified() {
@@ -210,5 +224,42 @@ impl Accept for Arc<UtpSocketUdp> {
         let addr = stream.remote_addr();
         let (read, write) = stream.split();
         Ok((addr, (read, write)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_utp_opts_default_and_override() {
+        let cancel = CancellationToken::new();
+
+        let opts = resolve_utp_opts(None, None, cancel.clone());
+        assert_eq!(opts.max_live_vsocks, Some(DEFAULT_UTP_MAX_STREAMS));
+        assert_eq!(opts.max_live_vsocks.unwrap().get(), 512);
+        assert!(opts.dont_wait_for_lastack);
+
+        let opts = resolve_utp_opts(
+            Some(librqbit_utp::SocketOpts {
+                max_live_vsocks: None,
+                ..Default::default()
+            }),
+            None,
+            cancel.clone(),
+        );
+        assert_eq!(opts.max_live_vsocks, Some(DEFAULT_UTP_MAX_STREAMS));
+        assert_eq!(opts.max_live_vsocks.unwrap().get(), 512);
+
+        let explicit = NonZeroUsize::new(1024).unwrap();
+        let opts = resolve_utp_opts(
+            Some(librqbit_utp::SocketOpts {
+                max_live_vsocks: Some(explicit),
+                ..Default::default()
+            }),
+            None,
+            cancel,
+        );
+        assert_eq!(opts.max_live_vsocks, Some(explicit));
     }
 }
