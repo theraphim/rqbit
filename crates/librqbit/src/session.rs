@@ -37,7 +37,7 @@ use crate::{
     },
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
-        TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
+        TorrentMetadata, TorrentStateLive, TrackerGuard, initializing::TorrentStateInitializing,
     },
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
 };
@@ -74,6 +74,12 @@ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 use tracker_comms::{TrackerComms, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
+pub(crate) const TRACKER_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) struct PeerRxBundle {
+    pub stream: PeerStream,
+    pub tracker: Option<TrackerGuard>,
+}
 
 pub type TorrentId = usize;
 
@@ -1307,9 +1313,14 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        let mut pending_stops = Vec::new();
         for torrent in &torrents {
-            if let Err(e) = torrent.pause_internal() {
-                debug!("error pausing torrent: {e:#}");
+            match torrent.pause_internal_with_tracker() {
+                Ok((_, Some(stop))) => pending_stops.push(stop),
+                Ok((_, None)) => {}
+                Err(e) => {
+                    debug!("error pausing torrent: {e:#}");
+                }
             }
         }
         let inits: Vec<_> = torrents.iter().filter_map(|t| t.initializing()).collect();
@@ -1324,6 +1335,17 @@ impl Session {
             warn!("timed out waiting for initial checks to pause during session stop");
         }
         self.flush_persistence_state().await;
+        if !pending_stops.is_empty() {
+            let _ = tokio::time::timeout(
+                TRACKER_STOP_TIMEOUT,
+                futures::future::join_all(
+                    pending_stops
+                        .into_iter()
+                        .map(|stop| stop.announce_stopped(TRACKER_STOP_TIMEOUT)),
+                ),
+            )
+            .await;
+        }
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1486,8 +1508,8 @@ impl Session {
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
-        let make_peer_rx = || {
-            self.make_peer_rx(
+        let make_peer_rx_bundle = || {
+            self.make_peer_rx_bundle(
                 info_hash,
                 trackers.clone(),
                 !opts.paused && !opts.list_only,
@@ -1499,38 +1521,51 @@ impl Session {
 
         let mut seen_peers = Vec::new();
 
-        let (metadata, peer_rx) = {
+        let (metadata, peer_rx_bundle) = {
             match metadata {
                 Some(metadata) => {
-                    let mut peer_rx = None;
+                    let mut peer_rx_bundle = None;
                     if !opts.paused && !opts.list_only {
-                        peer_rx = make_peer_rx();
+                        peer_rx_bundle = make_peer_rx_bundle();
                     }
-                    (metadata, peer_rx)
+                    (metadata, peer_rx_bundle)
                 }
                 None => {
-                    let peer_rx = match make_peer_rx() {
-                        Some(peer_rx) => peer_rx,
-                        None if self.listen_addr.is_some() => futures::stream::empty().boxed(),
+                    let peer_rx_bundle = match make_peer_rx_bundle() {
+                        Some(bundle) => bundle,
+                        None if self.listen_addr.is_some() => PeerRxBundle {
+                            stream: futures::stream::empty().boxed(),
+                            tracker: None,
+                        },
                         None => bail!(
                             "no known way to resolve peers (no DHT, no trackers, no initial_peers, no listener)"
                         ),
                     };
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx_bundle.stream,
+                            peer_rx_bundle.tracker,
+                            &trackers,
+                            opts.peer_opts,
+                        )
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
                     // while resolving the magnet.
                     seen_peers = resolved_magnet.seen_peers.clone();
-                    let peer_rx = Some(
-                        merge_streams(
-                            resolved_magnet.peer_rx,
-                            futures::stream::iter(resolved_magnet.seen_peers),
-                        )
-                        .boxed(),
-                    );
-                    (resolved_magnet.metadata, peer_rx)
+                    let peer_rx = merge_streams(
+                        resolved_magnet.peer_rx,
+                        futures::stream::iter(resolved_magnet.seen_peers),
+                    )
+                    .boxed();
+                    (
+                        resolved_magnet.metadata,
+                        Some(PeerRxBundle {
+                            stream: peer_rx,
+                            tracker: resolved_magnet.tracker,
+                        }),
+                    )
                 }
             }
         };
@@ -1668,8 +1703,14 @@ impl Session {
 
         let _e = managed_torrent.shared.span.clone().entered();
 
+        let peer_rx_bundle = if opts.paused {
+            drop(peer_rx_bundle);
+            None
+        } else {
+            peer_rx_bundle
+        };
         managed_torrent
-            .start(peer_rx, opts.paused)
+            .start(peer_rx_bundle, opts.paused)
             .context("error starting torrent")?;
 
         if let Some(name) = metadata.info.name() {
@@ -1716,9 +1757,13 @@ impl Session {
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
-        if let Err(e) = removed.pause_internal() {
-            debug!("error pausing torrent before deletion: {e:#}")
-        }
+        let mut pending_stop = match removed.pause_internal_with_tracker() {
+            Ok((_, stop)) => stop,
+            Err(e) => {
+                debug!("error pausing torrent before deletion: {e:#}");
+                None
+            }
+        };
 
         let metadata = removed.metadata.load_full().expect("TODO");
 
@@ -1727,14 +1772,18 @@ impl Session {
                 ManagedTorrentState::Initializing(p) => p.files.take().ok(),
                 ManagedTorrentState::Paused(p) => Some(p.files),
                 ManagedTorrentState::Live(l) => l
-                    .pause()
-                    // inspect_err not available in 1.75
+                    .pause_with_tracker()
                     .map_err(|e| {
                         warn!(?id, "error pausing torrent: {e:#}");
                         e
                     })
                     .ok()
-                    .map(|p| p.files),
+                    .map(|(p, stop)| {
+                        if pending_stop.is_none() {
+                            pending_stop = stop;
+                        }
+                        p.files
+                    }),
                 _ => None,
             })
             .map(Ok)
@@ -1744,6 +1793,10 @@ impl Session {
                     .storage_factory
                     .create(removed.shared(), &metadata)
             });
+
+        if let Some(stop) = pending_stop {
+            stop.announce_stopped(TRACKER_STOP_TIMEOUT).await;
+        }
 
         if let Some(p) = self.persistence.as_ref() {
             if let Err(e) = p.delete(id).await {
@@ -1788,13 +1841,13 @@ impl Session {
         Ok(())
     }
 
-    pub fn make_peer_rx_managed_torrent(
+    pub(crate) fn make_peer_rx_managed_torrent_bundle(
         self: &Arc<Self>,
         t: &Arc<ManagedTorrent>,
         announce: bool,
-    ) -> Option<PeerStream> {
+    ) -> Option<PeerRxBundle> {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
-        self.make_peer_rx(
+        self.make_peer_rx_bundle(
             t.info_hash(),
             t.shared().trackers.iter().cloned().collect(),
             announce,
@@ -1804,8 +1857,17 @@ impl Session {
         )
     }
 
+    pub fn make_peer_rx_managed_torrent(
+        self: &Arc<Self>,
+        t: &Arc<ManagedTorrent>,
+        announce: bool,
+    ) -> Option<PeerStream> {
+        self.make_peer_rx_managed_torrent_bundle(t, announce)
+            .map(|bundle| bundle.stream)
+    }
+
     // Get a peer stream from both DHT and trackers.
-    fn make_peer_rx(
+    fn make_peer_rx_bundle(
         self: &Arc<Self>,
         info_hash: Id20,
         mut trackers: Vec<url::Url>,
@@ -1813,7 +1875,7 @@ impl Session {
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
-    ) -> Option<PeerStream> {
+    ) -> Option<PeerRxBundle> {
         let dht_rx = if is_private {
             None
         } else {
@@ -1848,7 +1910,7 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
+        let (tracker_rx, tracker_guard) = match TrackerComms::start(
             info_hash,
             self.peer_id,
             trackers.into_iter().collect(),
@@ -1857,20 +1919,27 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
-        );
+        ) {
+            Some((stream, handle)) => (Some(stream), Some(TrackerGuard::new(handle))),
+            None => (None, None),
+        };
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
         } else {
             Some(futures::stream::iter(initial_peers))
         };
-        merge_two_optional_streams(
+        let stream = merge_two_optional_streams(
             merge_two_optional_streams(
                 merge_two_optional_streams(dht_rx, tracker_rx),
                 initial_peers_rx,
             ),
             lsd_rx,
-        )
+        )?;
+        Some(PeerRxBundle {
+            stream,
+            tracker: tracker_guard,
+        })
     }
 
     async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
@@ -1882,7 +1951,10 @@ impl Session {
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let transitioned = handle.pause_internal()?;
+        let (transitioned, pending_stop) = handle.pause_internal_with_tracker()?;
+        if let Some(stop) = pending_stop {
+            stop.announce_stopped(TRACKER_STOP_TIMEOUT).await;
+        }
         self.try_update_persistence_metadata(handle).await;
         if transitioned {
             handle.event_bus().emit(TorrentEventKind::Paused);
@@ -1891,7 +1963,7 @@ impl Session {
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
+        let peer_rx = self.make_peer_rx_managed_torrent_bundle(handle, true);
         handle.start(peer_rx, false)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
@@ -1919,6 +1991,7 @@ impl Session {
         self: &Arc<Self>,
         info_hash: Id20,
         peer_rx: PeerStream,
+        tracker: Option<TrackerGuard>,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
@@ -1968,6 +2041,7 @@ impl Session {
                         }
                         seen
                     },
+                    tracker,
                 })
             }
             ReadMetainfoResult::ChannelClosed { .. } => {
@@ -2022,6 +2096,7 @@ pub(crate) struct ResolveMagnetResult {
     pub metadata: TorrentMetadata,
     pub peer_rx: PeerStream,
     pub seen_peers: Vec<SocketAddr>,
+    pub tracker: Option<TrackerGuard>,
 }
 
 fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
