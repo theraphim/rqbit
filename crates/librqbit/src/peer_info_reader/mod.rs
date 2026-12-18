@@ -30,7 +30,7 @@ use crate::{
     stream_connect::{ConnectionKind, StreamConnector},
 };
 
-pub(crate) async fn read_metainfo_from_peer(
+fn new_metainfo_connection(
     addr: SocketAddr,
     peer_id: Id20,
     info_hash: Id20,
@@ -38,10 +38,14 @@ pub(crate) async fn read_metainfo_from_peer(
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
-) -> anyhow::Result<TorrentAndInfoBytes> {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
-        Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
-    >();
+) -> (
+    PeerConnection<Handler>,
+    tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
+    tokio::sync::oneshot::Receiver<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
+    tokio::sync::broadcast::Receiver<librqbit_core::lengths::ValidPieceIndex>,
+) {
+    let (result_tx, result_rx) =
+        tokio::sync::oneshot::channel::<Result<TorrentAndInfoBytes, bencode::DeserializeError>>();
     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
     let handler = Handler {
         addr,
@@ -60,18 +64,69 @@ pub(crate) async fn read_metainfo_from_peer(
         spawner,
         connector,
     );
-
-    let result_reader = result_rx;
     let (_, brx) = tokio::sync::broadcast::channel(1);
-    let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
+    (connection, writer_rx, result_rx, brx)
+}
 
+async fn await_metainfo(
+    result_rx: tokio::sync::oneshot::Receiver<
+        Result<TorrentAndInfoBytes, bencode::DeserializeError>,
+    >,
+    connection_runner: impl std::future::Future<Output = crate::Result<()>>,
+) -> anyhow::Result<TorrentAndInfoBytes> {
     tokio::select! {
-        result = result_reader => Ok(result??),
+        biased;
+        result = result_rx => Ok(result??),
         whatever = connection_runner => match whatever {
             Ok(_) => anyhow::bail!("connection runner completed first"),
             Err(e) => Err(e.into())
         }
     }
+}
+
+pub(crate) async fn read_metainfo_from_peer(
+    addr: SocketAddr,
+    peer_id: Id20,
+    info_hash: Id20,
+    peer_connection_options: Option<PeerConnectionOptions>,
+    spawner: BlockingSpawner,
+    connector: Arc<StreamConnector>,
+    client_name_and_version: String,
+) -> anyhow::Result<TorrentAndInfoBytes> {
+    let (connection, writer_rx, result_rx, brx) = new_metainfo_connection(
+        addr,
+        peer_id,
+        info_hash,
+        peer_connection_options,
+        spawner,
+        connector,
+        client_name_and_version,
+    );
+    let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
+    await_metainfo(result_rx, connection_runner).await
+}
+
+pub(crate) async fn read_metainfo_from_incoming_peer(
+    incoming: crate::session::CheckedIncomingConnection,
+    peer_id: Id20,
+    info_hash: Id20,
+    peer_connection_options: Option<PeerConnectionOptions>,
+    spawner: BlockingSpawner,
+    connector: Arc<StreamConnector>,
+    client_name_and_version: String,
+) -> anyhow::Result<TorrentAndInfoBytes> {
+    let (connection, writer_rx, result_rx, brx) = new_metainfo_connection(
+        incoming.addr,
+        peer_id,
+        info_hash,
+        peer_connection_options,
+        spawner,
+        connector,
+        client_name_and_version,
+    );
+    let connection_runner =
+        async move { connection.manage_peer_incoming(writer_rx, incoming, brx).await };
+    await_metainfo(result_rx, connection_runner).await
 }
 
 #[derive(Default)]
@@ -84,6 +139,9 @@ struct HandlerLocked {
 
 impl HandlerLocked {
     fn new(metadata_size: u32) -> anyhow::Result<Self> {
+        if metadata_size == 0 {
+            anyhow::bail!("metadata size is 0");
+        }
         if metadata_size > 32 * 1024 * 1024 {
             anyhow::bail!("metadata size {} is too big", metadata_size);
         }
@@ -188,10 +246,18 @@ impl PeerConnectionHandler for Handler {
                 .locked
                 .write()
                 .as_mut()
-                .unwrap()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("received ut_metadata data before extended handshake")
+                })?
                 .record_piece(&utdata, &self.info_hash)?;
             if piece_ready {
-                let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
+                let buf = Bytes::from(
+                    self.locked
+                        .write()
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("metadata result already sent"))?
+                        .buffer,
+                );
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
                     .map(|i| {
                         use clone_to_owned::CloneToOwned;
@@ -206,7 +272,7 @@ impl PeerConnectionHandler for Handler {
                 self.result_tx
                     .lock()
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("oneshot is consumed"))?
+                    .ok_or_else(|| anyhow::anyhow!("metadata result already sent"))?
                     .send(info)
                     .map_err(|_| {
                         anyhow::anyhow!("torrent info deserialized, but consumer closed")

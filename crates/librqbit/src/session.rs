@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -104,6 +104,27 @@ impl SessionDatabase {
     }
 }
 
+type PendingMagnetSenders =
+    HashMap<Id20, Vec<(u64, tokio::sync::mpsc::Sender<CheckedIncomingConnection>)>>;
+
+struct PendingMagnetGuard {
+    pending_magnets: Arc<RwLock<PendingMagnetSenders>>,
+    info_hash: Id20,
+    id: u64,
+}
+
+impl Drop for PendingMagnetGuard {
+    fn drop(&mut self) {
+        let mut guard = self.pending_magnets.write();
+        if let Some(entries) = guard.get_mut(&self.info_hash) {
+            entries.retain(|(id, _)| *id != self.id);
+            if entries.is_empty() {
+                guard.remove(&self.info_hash);
+            }
+        }
+    }
+}
+
 pub struct Session {
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
@@ -115,6 +136,8 @@ pub struct Session {
     peer_id: Id20,
     announce_port: Option<u16>,
     listen_addr: Option<SocketAddr>,
+    pending_magnets: Arc<RwLock<PendingMagnetSenders>>,
+    next_pending_magnet_id: AtomicU64,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
@@ -798,6 +821,8 @@ impl Session {
                 cancellation_token: token,
                 announce_port: listen_result.as_ref().and_then(|l| l.announce_port),
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
+                pending_magnets: Default::default(),
+                next_pending_magnet_id: AtomicU64::new(0),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
                 connector: stream_connector,
@@ -908,13 +933,61 @@ impl Session {
         .boxed()
     }
 
+    fn register_pending_magnet(
+        &self,
+        info_hash: Id20,
+    ) -> (
+        tokio::sync::mpsc::Receiver<CheckedIncomingConnection>,
+        PendingMagnetGuard,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let id = self.next_pending_magnet_id.fetch_add(1, Ordering::Relaxed);
+        self.pending_magnets
+            .write()
+            .entry(info_hash)
+            .or_default()
+            .push((id, tx));
+        (
+            rx,
+            PendingMagnetGuard {
+                pending_magnets: self.pending_magnets.clone(),
+                info_hash,
+                id,
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_magnet_count(&self, info_hash: Id20) -> usize {
+        self.pending_magnets
+            .read()
+            .get(&info_hash)
+            .map_or(0, Vec::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_magnets_is_empty(&self) -> bool {
+        self.pending_magnets.read().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_pending_magnet_for_test(
+        &self,
+        info_hash: Id20,
+    ) -> (
+        tokio::sync::mpsc::Receiver<CheckedIncomingConnection>,
+        impl Drop + 'static,
+    ) {
+        self.register_pending_magnet(info_hash)
+    }
+
     async fn check_incoming_connection(
         self: Arc<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
         mut reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
-    ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
+    ) -> anyhow::Result<Option<(Arc<TorrentStateLive>, CheckedIncomingConnection)>> {
         let rwtimeout = self
             .peer_opts
             .read_write_timeout
@@ -947,31 +1020,55 @@ impl Session {
             bail!("seems like we are connecting to ourselves, ignoring");
         }
 
-        let (id, torrent) = self
+        let existing_torrent = self
             .db
             .read()
             .torrents
             .iter()
             .find(|(_, t)| t.info_hash() == h.info_hash)
-            .map(|(id, t)| (*id, t.clone()))
-            .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
+            .map(|(id, t)| (*id, t.clone()));
 
-        let live = torrent
-            .live_wait_initializing(Duration::from_secs(5))
-            .await
-            .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
+        let mut checked = CheckedIncomingConnection {
+            addr,
+            reader,
+            writer,
+            kind,
+            handshake: h,
+            read_buf,
+        };
 
-        Ok((
-            live,
-            CheckedIncomingConnection {
-                addr,
-                reader,
-                writer,
-                kind,
-                handshake: h,
-                read_buf,
-            },
-        ))
+        if let Some((id, torrent)) = existing_torrent {
+            let live = torrent
+                .live_wait_initializing(Duration::from_secs(5))
+                .await
+                .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
+            return Ok(Some((live, checked)));
+        }
+
+        let info_hash = checked.handshake.info_hash;
+        {
+            let guard = self.pending_magnets.read();
+            if let Some(senders) = guard.get(&info_hash) {
+                for (_, tx) in senders {
+                    match tx.try_send(checked) {
+                        Ok(()) => {
+                            debug!(
+                                ?addr,
+                                ?info_hash,
+                                "routed incoming peer to pending magnet resolution"
+                            );
+                            return Ok(None);
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(c))
+                        | Err(tokio::sync::mpsc::error::TrySendError::Closed(c)) => {
+                            checked = c;
+                        }
+                    }
+                }
+                bail!("pending magnet channel full or closed for {:?}", info_hash);
+            }
+        }
+        bail!("didn't find a matching torrent {:?}", info_hash);
     }
 
     async fn task_listener<A: Accept>(
@@ -1009,10 +1106,12 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
-                    let (addr, kind) = (checked.addr, checked.kind);
-                    if let Err(e) = live.add_incoming_peer(checked) {
-                        warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+                Some(res) = futs.next(), if !futs.is_empty() => {
+                    if let Ok(Some((live, checked))) = res {
+                        let (addr, kind) = (checked.addr, checked.kind);
+                        if let Err(e) = live.add_incoming_peer(checked) {
+                            warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+                        }
                     }
                 },
                 else => continue,
@@ -1265,9 +1364,13 @@ impl Session {
                     (metadata, peer_rx)
                 }
                 None => {
-                    let peer_rx = make_peer_rx().context(
-                        "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
-                    )?;
+                    let peer_rx = match make_peer_rx() {
+                        Some(peer_rx) => peer_rx,
+                        None if self.listen_addr.is_some() => futures::stream::empty().boxed(),
+                        None => bail!(
+                            "no known way to resolve peers (no DHT, no trackers, no initial_peers, no listener)"
+                        ),
+                    };
                     let resolved_magnet = self
                         .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
                         .await?;
@@ -1659,17 +1762,30 @@ impl Session {
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
-        match read_metainfo_from_peer_receiver(
-            self.peer_id,
-            info_hash,
-            Default::default(),
-            peer_rx,
-            Some(self.merge_peer_opts(peer_opts)),
-            self.connector.clone(),
-            self.client_name_and_version.clone(),
-        )
-        .await
-        {
+        let (incoming_rx, _pending_guard) = if self.listen_addr.is_some() {
+            let (rx, guard) = self.register_pending_magnet(info_hash);
+            (Some(rx), Some(guard))
+        } else {
+            (None, None)
+        };
+
+        let res = tokio::select! {
+            res = read_metainfo_from_peer_receiver(
+                self.peer_id,
+                info_hash,
+                Default::default(),
+                peer_rx,
+                incoming_rx,
+                Some(self.merge_peer_opts(peer_opts)),
+                self.connector.clone(),
+                self.client_name_and_version.clone(),
+            ) => res,
+            _ = self.cancellation_token.cancelled() => {
+                bail!("session is stopping");
+            }
+        };
+
+        match res {
             ReadMetainfoResult::Found {
                 info,
                 info_bytes,
