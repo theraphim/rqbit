@@ -4,6 +4,7 @@ mod e2e_have;
 mod e2e_padded_files;
 mod e2e_resolve_magnet_incoming;
 mod e2e_stream;
+mod e2e_tracker_lifecycle;
 mod events;
 mod fake_peer;
 mod persistence;

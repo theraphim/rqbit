@@ -16,9 +16,7 @@ use librqbit_core::{
 #[derive(Clone, Copy)]
 pub enum TrackerRequestEvent {
     Started,
-    #[allow(dead_code)]
     Stopped,
-    #[allow(dead_code)]
     Completed,
 }
 
@@ -36,7 +34,7 @@ pub struct TrackerRequest<'a> {
     pub ip: Option<IpAddr>,
     pub numwant: Option<usize>,
     pub key: Option<u32>,
-    pub trackerid: Option<&'a str>,
+    pub trackerid: Option<&'a [u8]>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -144,12 +142,12 @@ pub struct TrackerResponse<'a> {
     #[allow(dead_code)]
     #[serde(rename = "min interval")]
     pub min_interval: Option<u64>,
-    #[allow(dead_code)]
+    #[serde(rename = "tracker id", borrow)]
     pub tracker_id: Option<ByteBuf<'a>>,
     #[allow(dead_code)]
     #[serde(default)]
     pub incomplete: u64,
-    #[serde(borrow)]
+    #[serde(default, borrow)]
     pub peers: Peers<'a, SocketAddrV4>,
     #[serde(default, borrow)]
     pub peers6: Peers<'a, SocketAddrV6>,
@@ -197,8 +195,9 @@ impl TrackerRequest<'_> {
         if let Some(key) = &self.key {
             write!(s, "&key={key}").unwrap();
         }
-        if let Some(trackerid) = &self.trackerid {
-            write!(s, "&trackerid={trackerid}").unwrap();
+        if let Some(trackerid) = self.trackerid {
+            s.push_str("&trackerid=");
+            s.push_str(u::encode_binary(trackerid).as_ref());
         }
         s
     }
@@ -260,6 +259,51 @@ mod tests {
                     .parse()
                     .unwrap()
             ]
+        );
+    }
+
+    #[test]
+    fn test_parse_tracker_response_tracker_id_and_missing_peers() {
+        let data = b"d8:intervali900e10:tracker id7:abc\x00\xff&=e";
+        let response = bencode::from_bytes::<TrackerResponse>(data).unwrap();
+        assert_eq!(response.interval, 900);
+        assert_eq!(
+            response.tracker_id.as_ref().map(|b| b.as_ref()),
+            Some(&b"abc\x00\xff&="[..])
+        );
+        assert_eq!(response.iter_peers().count(), 0);
+    }
+
+    #[test]
+    fn test_serialize_trackerid_percent_encoded_and_stopped_numwant() {
+        let info_hash = Id20::new([1u8; 20]);
+        let peer_id = Id20::new([2u8; 20]);
+        let tracker_id = b"id \x00\xff&+=%";
+        let request = TrackerRequest {
+            info_hash: &info_hash,
+            peer_id: &peer_id,
+            port: 6881,
+            uploaded: 123,
+            downloaded: 456,
+            left: 789,
+            compact: true,
+            no_peer_id: false,
+            event: Some(TrackerRequestEvent::Stopped),
+            ip: None,
+            numwant: Some(0),
+            key: Some(42),
+            trackerid: Some(tracker_id),
+        };
+        let qs = request.as_querystring();
+        assert!(qs.contains("&event=stopped"), "qs={qs}");
+        assert!(qs.contains("&numwant=0"), "qs={qs}");
+        assert!(qs.contains("&key=42"), "qs={qs}");
+        assert!(qs.contains("&uploaded=123"), "qs={qs}");
+        assert!(qs.contains("&downloaded=456"), "qs={qs}");
+        assert!(qs.contains("&left=789"), "qs={qs}");
+        assert!(
+            qs.contains("&trackerid=id%20%00%FF%26%2B%3D%25"),
+            "qs={qs}"
         );
     }
 }

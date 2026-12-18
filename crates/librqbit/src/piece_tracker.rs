@@ -230,7 +230,7 @@ impl PieceTracker {
     }
 
     /// Mark piece as downloaded after successful hash verification.
-    /// Returns true if this piece completed all selected pieces.
+    /// Returns true if the torrent transitioned from unfinished to finished.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) -> bool {
         self.chunks.mark_piece_downloaded(piece)
     }

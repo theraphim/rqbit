@@ -42,6 +42,7 @@ pub struct AnnounceFields {
     pub uploaded: u64,
     pub event: u32,
     pub key: u32,
+    pub num_want: i32,
     pub port: u16,
 }
 
@@ -92,7 +93,7 @@ impl Request {
                 w.extend_from_slice(&fields.event.to_be_bytes())?;
                 w.extend_from_slice(&0u32.to_be_bytes())?; // ip address 0
                 w.extend_from_slice(&fields.key.to_be_bytes())?;
-                w.extend_from_slice(&(-1i32).to_be_bytes())?; // num want -1
+                w.extend_from_slice(&fields.num_want.to_be_bytes())?;
                 w.extend_from_slice(&fields.port.to_be_bytes())?;
             }
         }
@@ -434,6 +435,34 @@ mod tests {
         dbg!(tid, response);
     }
 
+    #[test]
+    fn test_serialize_announce_num_want() {
+        let hash = Id20::new([0xabu8; 20]);
+        let peer_id = Id20::new([0xcdu8; 20]);
+        let mut buf = [0u8; 128];
+
+        for num_want in [-1i32, 0i32, 50i32] {
+            let req = Request::Announce(
+                0x1122334455667788,
+                AnnounceFields {
+                    info_hash: hash,
+                    peer_id,
+                    downloaded: 10,
+                    left: 20,
+                    uploaded: 30,
+                    event: EVENT_NONE,
+                    key: 0xdeadbeef,
+                    num_want,
+                    port: 6881,
+                },
+            );
+            let len = req.serialize(0x01020304, &mut buf).unwrap();
+            assert_eq!(len, 98);
+            assert_eq!(&buf[92..96], &num_want.to_be_bytes());
+            assert_eq!(&buf[96..98], &6881u16.to_be_bytes());
+        }
+    }
+
     #[ignore]
     #[tokio::test]
     async fn test_announce() {
@@ -472,6 +501,7 @@ mod tests {
                 uploaded: 0,
                 event: EVENT_NONE,
                 key: 0, // whatever that is?
+                num_want: -1,
                 port: 24563,
             },
         );
