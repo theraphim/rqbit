@@ -1,8 +1,12 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use dashmap::DashMap;
-use librqbit_core::lengths::ValidPieceIndex;
-use parking_lot::RwLock;
+use librqbit_core::{hash_id::Id20, lengths::ValidPieceIndex};
+use parking_lot::{Mutex, RwLock};
 
 use crate::{
     Error,
@@ -21,6 +25,10 @@ pub(crate) struct PeerStates {
 
     // This keeps track of live addresses we connected to, for PEX.
     pub live_outgoing_peers: RwLock<HashSet<PeerHandle>>,
+    // Maps non-zero live peer_ids to the active handle owning them.
+    // Strict leaf lock: never acquire `states`, `live_outgoing_peers`, or
+    // `_locked` while holding this mutex.
+    pub live_peer_ids: Mutex<HashMap<Id20, PeerHandle>>,
     pub stats: AggregatePeerStatsAtomic,
     pub states: DashMap<PeerHandle, Peer>,
 }
@@ -83,11 +91,52 @@ impl PeerStates {
             .flatten()
     }
 
+    /// Claims a live `peer_id` for `handle`. All-zero `peer_id` is exempt.
+    /// Returns `Err(existing)` if another handle currently owns `peer_id`.
+    pub(crate) fn try_claim_live_peer_id(
+        &self,
+        peer_id: Id20,
+        handle: PeerHandle,
+    ) -> Result<(), PeerHandle> {
+        if peer_id == Id20::default() {
+            return Ok(());
+        }
+        use std::collections::hash_map::Entry;
+        let mut live_ids = self.live_peer_ids.lock();
+        match live_ids.entry(peer_id) {
+            Entry::Vacant(vac) => {
+                vac.insert(handle);
+                Ok(())
+            }
+            Entry::Occupied(occ) => Err(*occ.get()),
+        }
+    }
+
+    /// Releases `peer_id` only if it is currently owned by `handle`.
+    pub(crate) fn release_live_peer_id(&self, peer_id: Id20, handle: PeerHandle) {
+        if peer_id == Id20::default() {
+            return;
+        }
+        use std::collections::hash_map::Entry;
+        let mut live_ids = self.live_peer_ids.lock();
+        if let Entry::Occupied(occ) = live_ids.entry(peer_id)
+            && *occ.get() == handle
+        {
+            occ.remove();
+        }
+    }
+
     pub fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
         let p = self.states.remove(&handle).map(|r| r.1)?;
         let s = p.get_state();
         self.stats.dec(s);
         self.session_stats.dec(s);
+        if let PeerState::Live(live) = s {
+            self.release_live_peer_id(live.peer_id, handle);
+            if let Some(addr) = p.outgoing_address {
+                self.live_outgoing_peers.write().remove(&addr);
+            }
+        }
 
         Some(p)
     }
@@ -201,19 +250,28 @@ mod tests {
         PeerStates {
             session_stats: Default::default(),
             live_outgoing_peers: Default::default(),
+            live_peer_ids: Default::default(),
             stats: Default::default(),
             states: Default::default(),
         }
     }
 
+    fn make_peer_id(byte: u8) -> Id20 {
+        Id20::new([byte; 20])
+    }
+
     // Returns the peer handle, keeping the receiving end of the peer channel alive.
     fn add_live_peer(peers: &PeerStates, addr: &str) -> (PeerHandle, PeerRx) {
+        add_live_peer_with_id(peers, addr, Id20::default())
+    }
+
+    fn add_live_peer_with_id(peers: &PeerStates, addr: &str, peer_id: Id20) -> (PeerHandle, PeerRx) {
         let addr: SocketAddr = addr.parse().unwrap();
         peers.add_if_not_seen(addr).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         peers
             .with_peer_mut(addr, "test", |peer| {
-                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp)
+                peer.incoming_connection(peer_id, tx, peers, ConnectionKind::Tcp)
             })
             .unwrap()
             .unwrap();
@@ -289,8 +347,8 @@ mod tests {
     #[test]
     fn seeders_are_counted_per_peer() {
         let peers = make_peer_states();
-        let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
-        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.1:1235");
+        let (a, _rx_a) = add_live_peer_with_id(&peers, "127.0.0.1:1234", make_peer_id(1));
+        let (b, _rx_b) = add_live_peer_with_id(&peers, "127.0.0.1:1235", make_peer_id(2));
 
         peers
             .update_bitfield(a, full_bitfield(), TOTAL_PIECES)
@@ -307,5 +365,62 @@ mod tests {
 
         peers.drop_peer(a).unwrap();
         assert_eq!(live_seeders(&peers), (1, 1));
+    }
+
+    #[test]
+    fn duplicate_nonzero_peer_id_is_rejected_and_zero_is_exempt() {
+        let peers = make_peer_states();
+        let a: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:1235".parse().unwrap();
+        let id = make_peer_id(42);
+
+        assert_eq!(peers.try_claim_live_peer_id(id, a), Ok(()));
+        assert_eq!(peers.try_claim_live_peer_id(id, b), Err(a));
+        assert_eq!(peers.try_claim_live_peer_id(id, a), Err(a));
+
+        // Releasing with a mismatched handle must not drop owner's claim.
+        peers.release_live_peer_id(id, b);
+        assert_eq!(peers.try_claim_live_peer_id(id, b), Err(a));
+
+        // Releasing with the owning handle frees the peer_id for reuse.
+        peers.release_live_peer_id(id, a);
+        assert_eq!(peers.try_claim_live_peer_id(id, b), Ok(()));
+
+        // All-zero peer_id is exempt and can be claimed by multiple handles simultaneously.
+        let zero = Id20::default();
+        assert_eq!(peers.try_claim_live_peer_id(zero, a), Ok(()));
+        assert_eq!(peers.try_claim_live_peer_id(zero, b), Ok(()));
+        peers.release_live_peer_id(zero, a);
+        assert!(peers.live_peer_ids.lock().contains_key(&id));
+        assert!(!peers.live_peer_ids.lock().contains_key(&zero));
+    }
+
+    #[test]
+    fn live_peer_id_released_by_set_state_destroy_and_drop_peer() {
+        let peers = make_peer_states();
+        let id1 = make_peer_id(1);
+        let id2 = make_peer_id(2);
+        let id3 = make_peer_id(3);
+
+        // Released via set_state (mark_peer_not_needed)
+        let (a, _rx_a) = add_live_peer_with_id(&peers, "127.0.0.1:1234", id1);
+        assert!(peers.live_peer_ids.lock().get(&id1) == Some(&a));
+        peers.mark_peer_not_needed(a).unwrap();
+        assert!(!peers.live_peer_ids.lock().contains_key(&id1));
+
+        // Released via destroy
+        let (b, _rx_b) = add_live_peer_with_id(&peers, "127.0.0.1:1235", id2);
+        let peer_b = peers.states.remove(&b).unwrap().1;
+        assert!(peers.live_peer_ids.lock().get(&id2) == Some(&b));
+        peer_b.destroy(&peers);
+        assert!(!peers.live_peer_ids.lock().contains_key(&id2));
+
+        // Released via drop_peer (and outgoing_address removed from live_outgoing_peers)
+        let (c, _rx_c) = add_live_peer_with_id(&peers, "127.0.0.1:1236", id3);
+        peers.live_outgoing_peers.write().insert(c);
+        assert!(peers.live_peer_ids.lock().get(&id3) == Some(&c));
+        peers.drop_peer(c).unwrap();
+        assert!(!peers.live_peer_ids.lock().contains_key(&id3));
+        assert!(!peers.live_outgoing_peers.read().contains(&c));
     }
 }

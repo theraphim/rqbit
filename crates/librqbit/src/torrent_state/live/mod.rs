@@ -321,6 +321,7 @@ impl TorrentStateLive {
                 stats: Default::default(),
                 states: Default::default(),
                 live_outgoing_peers: Default::default(),
+                live_peer_ids: Default::default(),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
@@ -458,7 +459,19 @@ impl TorrentStateLive {
                 peer.stats.counters.clone()
             }
             Entry::Vacant(vac) => {
-                atomic_inc(&self.peers.stats.seen);
+                if let Err(existing) = self
+                    .peers
+                    .try_claim_live_peer_id(checked_peer.handshake.peer_id, checked_peer.addr)
+                {
+                    debug!(
+                        addr = %checked_peer.addr,
+                        existing = %existing,
+                        kind = %checked_peer.kind,
+                        peer_id = ?checked_peer.handshake.peer_id,
+                        "duplicate live peer_id, ignoring incoming connection"
+                    );
+                    return Ok(AddIncomingPeerResult::AlreadyActive);
+                }
                 let peer = Peer::new_live_for_incoming_connection(
                     *vac.key(),
                     checked_peer.handshake.peer_id,
@@ -468,6 +481,7 @@ impl TorrentStateLive {
                 );
                 let counters = peer.stats.counters.clone();
                 vac.insert(peer);
+                atomic_inc(&self.peers.stats.seen);
                 counters
             }
         };
@@ -748,10 +762,30 @@ impl TorrentStateLive {
         TimedExistence::new(timeit(reason, || self._locked.write()), reason)
     }
 
-    fn set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) {
-        self.peers.with_peer_mut(handle, "set_peer_live", |p| {
-            p.connecting_to_live(h.peer_id, &self.peers, connection_kind);
-        });
+    fn set_peer_live(
+        &self,
+        handle: PeerHandle,
+        h: Handshake,
+        connection_kind: ConnectionKind,
+    ) -> anyhow::Result<()> {
+        match self.peers.with_peer_mut(handle, "set_peer_live", |p| {
+            p.connecting_to_live(h.peer_id, &self.peers, connection_kind)
+        }) {
+            Some(Err(existing)) => {
+                debug!(
+                    addr = %handle,
+                    existing = %existing,
+                    peer_id = ?h.peer_id,
+                    "duplicate live peer_id, rejecting outgoing connection"
+                );
+                anyhow::bail!(
+                    "duplicate live peer_id {:?}, already connected via {}",
+                    h.peer_id,
+                    existing
+                );
+            }
+            Some(Ok(())) | None => Ok(()),
+        }
     }
 
     pub fn get_session_uploaded_bytes(&self) -> u64 {
@@ -1233,8 +1267,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
-        self.state.set_peer_live(self.addr, handshake, ckind);
-        Ok(())
+        self.state.set_peer_live(self.addr, handshake, ckind)
     }
 
     fn on_uploaded_bytes(&self, bytes: u32) {

@@ -16,7 +16,7 @@ use tracing::debug;
 
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
-use crate::type_aliases::BF;
+use crate::type_aliases::{BF, PeerHandle};
 
 use super::PeerStates;
 
@@ -146,6 +146,9 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.dec(&self.state);
         }
+        if let PeerState::Live(live) = &self.state {
+            counters.release_live_peer_id(live.peer_id, self.addr);
+        }
         if let (Some(addr), PeerState::Live(..)) = (self.outgoing_address, &self.state) {
             counters.live_outgoing_peers.write().remove(&addr);
         }
@@ -154,6 +157,9 @@ impl Peer {
     pub fn set_state(&mut self, new: PeerState, counters: &PeerStates) -> PeerState {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
+        }
+        if let PeerState::Live(live) = &self.state {
+            counters.release_live_peer_id(live.peer_id, self.addr);
         }
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {
@@ -210,6 +216,15 @@ impl Peer {
         if matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..)) {
             return Err(IncomingConnectionResult::AlreadyActive);
         }
+        if let Err(existing) = counters.try_claim_live_peer_id(peer_id, self.addr) {
+            debug!(
+                addr = %self.addr,
+                existing = %existing,
+                peer_id = ?peer_id,
+                "duplicate live peer_id, rejecting incoming connection"
+            );
+            return Err(IncomingConnectionResult::AlreadyActive);
+        }
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
                 self.set_state(
@@ -227,8 +242,9 @@ impl Peer {
         peer_id: Id20,
         counters: &PeerStates,
         conn_kind: ConnectionKind,
-    ) -> Option<&mut LivePeerState> {
+    ) -> Result<(), PeerHandle> {
         if let PeerState::Connecting(_) = &self.state {
+            counters.try_claim_live_peer_id(peer_id, self.addr)?;
             let tx = match self.take_state(counters) {
                 PeerState::Connecting(tx) => tx,
                 _ => unreachable!(),
@@ -237,10 +253,8 @@ impl Peer {
                 PeerState::Live(LivePeerState::new(peer_id, tx, false, conn_kind)),
                 counters,
             );
-            self.get_live_mut()
-        } else {
-            None
         }
+        Ok(())
     }
 
     pub fn set_not_needed(&mut self, counters: &PeerStates) -> PeerState {
@@ -250,8 +264,7 @@ impl Peer {
 
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
-    #[allow(dead_code)]
-    peer_id: Id20,
+    pub peer_id: Id20,
 
     pub client_name: Option<String>,
 

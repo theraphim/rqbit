@@ -1,5 +1,6 @@
 mod e2e;
 mod e2e_another_local_client;
+mod e2e_dedup_peer_id;
 mod e2e_have;
 mod e2e_padded_files;
 mod e2e_resolve_magnet_incoming;
