@@ -2,6 +2,7 @@ mod e2e;
 mod e2e_another_local_client;
 mod e2e_have;
 mod e2e_padded_files;
+mod e2e_resolve_magnet_incoming;
 mod e2e_stream;
 mod events;
 mod fake_peer;
