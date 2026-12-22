@@ -183,6 +183,11 @@ impl OpenedFile {
         })
     }
 
+    pub fn close(&self) {
+        let fd = self.file.write().fd.take();
+        drop(fd);
+    }
+
     pub fn lock_read(&self) -> crate::Result<impl Deref<Target = File>> {
         RwLockReadGuard::try_map(self.file.read(), |f| f.as_ref())
             .ok()
