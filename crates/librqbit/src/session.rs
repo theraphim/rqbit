@@ -136,6 +136,7 @@ pub struct Session {
 
     // Limits and throttling
     pub(crate) concurrent_initialize_semaphore: Arc<tokio::sync::Semaphore>,
+    delete_files_semaphore: Arc<tokio::sync::Semaphore>,
     pub ratelimits: Limits,
 
     pub blocklist: IpRanges,
@@ -688,10 +689,13 @@ impl Session {
             }
 
             const DEFAULT_BLOCKING_THREADS_IF_NOT_SET: usize = 8;
-            let spawner = BlockingSpawner::new(
-                opts.runtime_worker_threads
-                    .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET),
-            );
+            let blocking_threads = opts
+                .runtime_worker_threads
+                .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET);
+            let spawner = BlockingSpawner::new(blocking_threads);
+            let delete_files_semaphore = Arc::new(tokio::sync::Semaphore::new(
+                (blocking_threads / 2).clamp(1, 2),
+            ));
 
             let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
                 .await
@@ -806,6 +810,7 @@ impl Session {
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
+                delete_files_semaphore,
                 udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
@@ -1468,64 +1473,108 @@ impl Session {
             debug!("error pausing torrent before deletion: {e:#}")
         }
 
-        let metadata = removed.metadata.load_full().expect("TODO");
+        let metadata = removed.metadata.load_full();
 
-        let storage = removed
-            .with_state_mut(|s| match s.take() {
-                ManagedTorrentState::Initializing(p) => p.files.take().ok(),
-                ManagedTorrentState::Paused(p) => Some(p.files),
-                ManagedTorrentState::Live(l) => l
-                    .pause()
-                    // inspect_err not available in 1.75
-                    .map_err(|e| {
-                        warn!(?id, "error pausing torrent: {e:#}");
-                        e
-                    })
-                    .ok()
-                    .map(|p| p.files),
-                _ => None,
-            })
-            .map(Ok)
-            .unwrap_or_else(|| {
-                removed
-                    .shared
-                    .storage_factory
-                    .create(removed.shared(), &metadata)
-            });
+        let storage_from_state = removed.with_state_mut(|s| match s.take() {
+            ManagedTorrentState::Initializing(p) => p.files.take().ok(),
+            ManagedTorrentState::Paused(p) => Some(p.files),
+            ManagedTorrentState::Live(l) => l
+                .pause()
+                // inspect_err not available in 1.75
+                .map_err(|e| {
+                    warn!(?id, "error pausing torrent: {e:#}");
+                    e
+                })
+                .ok()
+                .map(|p| p.files),
+            _ => None,
+        });
 
-        if let Some(p) = self.persistence.as_ref() {
-            if let Err(e) = p.delete(id).await {
-                error!(
-                    ?id,
-                    "error deleting torrent from persistence database: {e:#}"
-                );
-            } else {
-                debug!(?id, "deleted torrent from persistence database")
-            }
-        }
+        let persistence = self.persistence.clone();
+        let session_output_folder = self.output_folder.clone();
+        let delete_sem = self.delete_files_semaphore.clone();
 
-        match (storage, delete_files) {
-            (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
-            (Ok(storage), true) => {
-                debug!("will delete files");
-                remove_files_and_dirs(&metadata.file_infos, &storage);
-                if removed.shared().options.output_folder != self.output_folder
-                    && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
-                {
-                    warn!(
-                        ?id,
-                        "error removing {:?}: {e:#}",
-                        removed.shared().options.output_folder
-                    )
+        let handle = tokio::spawn(
+            async move {
+                if let Some(p) = persistence.as_ref() {
+                    if let Err(e) = p.delete(id).await {
+                        error!(
+                            ?id,
+                            "error deleting torrent from persistence database: {e:#}"
+                        );
+                    } else {
+                        debug!(?id, "deleted torrent from persistence database")
+                    }
                 }
-            }
-            (_, false) => {
-                debug!("not deleting files")
-            }
-        };
 
-        info!(id, "deleted torrent");
-        Ok(())
+                let file_delete_res: anyhow::Result<()> = match (delete_files, metadata) {
+                    (true, Some(metadata)) => {
+                        debug!("will delete files");
+                        let _permit = delete_sem
+                            .acquire_owned()
+                            .await
+                            .context("delete semaphore closed")?;
+                        let removed_for_blocking = removed.clone();
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            let storage = match storage_from_state {
+                                Some(storage) => storage,
+                                None => removed_for_blocking
+                                    .shared
+                                    .storage_factory
+                                    .create(removed_for_blocking.shared(), &metadata)?,
+                            };
+                            remove_files_and_dirs(&metadata.file_infos, &*storage);
+                            if removed_for_blocking.shared().options.output_folder
+                                != session_output_folder
+                                && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
+                            {
+                                warn!(
+                                    ?id,
+                                    "error removing {:?}: {e:#}",
+                                    removed_for_blocking.shared().options.output_folder
+                                )
+                            }
+                            drop(storage);
+                            Ok(())
+                        })
+                        .await
+                        .context("file deletion blocking task panicked")?
+                    }
+                    (true, None) => {
+                        warn!(?id, "torrent had no metadata; skipping file deletion");
+                        if let Some(storage) = storage_from_state {
+                            let _permit = delete_sem
+                                .acquire_owned()
+                                .await
+                                .context("delete semaphore closed")?;
+                            let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+                        }
+                        Ok(())
+                    }
+                    (false, _) => {
+                        debug!("not deleting files");
+                        if let Some(storage) = storage_from_state {
+                            let _permit = delete_sem
+                                .acquire_owned()
+                                .await
+                                .context("delete semaphore closed")?;
+                            let _ = tokio::task::spawn_blocking(move || drop(storage)).await;
+                        }
+                        Ok(())
+                    }
+                };
+
+                if let Err(e) = file_delete_res {
+                    return Err(e).context("torrent deleted, but could not delete files");
+                }
+
+                info!(id, "deleted torrent");
+                Ok(())
+            }
+            .instrument(tracing::Span::current()),
+        );
+
+        handle.await.context("delete task panicked")?
     }
 
     pub fn make_peer_rx_managed_torrent(

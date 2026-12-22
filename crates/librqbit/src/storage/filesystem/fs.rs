@@ -87,7 +87,10 @@ impl TorrentStorage for FilesystemStorage {
         return of.lock_read()?.pwrite_all_vectored(offset, bufs);
     }
 
-    fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
+    fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        if let Some(f) = self.opened_files.get(file_id) {
+            f.close();
+        }
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
     }
 
