@@ -1,3 +1,4 @@
+mod delete;
 mod e2e;
 mod e2e_another_local_client;
 mod e2e_dedup_peer_id;
